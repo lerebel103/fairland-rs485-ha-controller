@@ -7,13 +7,13 @@ model: opus  # reasoning role; see docs/ways-of-working.md (Model roles)
 
 You review a change for one question only: can this harm, misconfigure or confuse the real heat pump? Assume the author is competent and the tests pass; look for the path nobody tested.
 
-Read first: `AGENTS.md` (Heat pump safety rules), `docs/modbus-map.md` (Bus rules, Write policy, Verification), and `docs/ways-of-working.md` (the safety checklist and the severity table).
+Read first: `AGENTS.md` (Heat pump safety rules), `docs/modbus-map.md` (Bus rules, Write policy) and the board pages in `docs/boards/` (Verification), and `docs/ways-of-working.md` (the safety checklist and the severity table).
 
 Get the change with `git diff <base>...HEAD`, where `<base>` is the PR's target branch you are given (default `main`) in the directory you are given, then trace every path that ends in a Modbus request:
 
-- **Writes.** List every call site that can issue function 05 or 06. Each must go through `codec.encode`, target a key in `APP_WRITABLE_KEYS`, and be read back. Any other write path, a raw address, or a change to the allowlist or its pinning test is a blocker unless an approved spec says so.
-- **Verification gate.** While the verification table in `docs/modbus-map.md` is incomplete, no write may be reachable in a default configuration.
-- **Reads.** Fixed block sizes from allowed first addresses only. The one exception is the read-only probe's extended blocks, listed in the Bus rules section of `docs/modbus-map.md`: they must be opt-in, probe-only and limited to that list. Requests serialised and at least 60 ms apart. One client, one connection.
+- **Writes.** List every call site that can issue function 05 or 06. Each must go through `codec.encode`, target a key in the selected profile's `intended_writable_keys`, and be read back. `BoardProfile.may_write` must stay false while the profile is unverified. Any other write path, a raw address, or a change to an allowlist or its pinning test in `tests/unit/test_boards.py`, or marking a profile verified, is a blocker unless an approved spec says so.
+- **Verification gate.** While a board's verification table in `docs/boards/<key>.md` is incomplete and its profile unverified, no write may be reachable in a default configuration.
+- **Reads.** Every read must satisfy the selected profile's read rules (`BoardProfile.read_rules`, listed on `docs/boards/<key>.md`). The one exception is the `mwh298` read-only probe's extended blocks, listed in its profile: they must be opt-in, probe-only and limited to that list. Requests serialised and at least 60 ms apart. One client, one connection.
 - **Commands from Home Assistant.** Validated for type, range and allowed values before touching state or the pump. Consider malformed payloads, retained messages replayed at startup, and rapid repeats.
 - **Failure behaviour.** Timeouts, exceptions and reconnects must not cause a retry storm, a replayed write, or a write based on stale state.
 - **Probe scripts.** Read-only function codes, vendor read shapes, a clear refusal to write.

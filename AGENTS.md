@@ -8,9 +8,9 @@ This file is the single source of agent instructions for Claude Code, Kiro and G
 
 These protect real hardware and override convenience.
 
-1. **Write allowlist.** The app may write only coil 0 (power) and holding registers 0–4 (operating mode, power mode, three setpoints). Never write service parameters, forced defrost or factory reset. Widening the allowlist needs an approved OpenSpec change. `tests/unit/test_registers.py` pins it.
-2. **Unverified map.** Until the Verification table in `docs/modbus-map.md` is filled in for the AXCR21V, nothing may write to the pump.
-3. **Bus rules.** Fixed read shapes (48 bits or 3 registers) from allowed first addresses, at least 60 ms apart, one master. Details in `docs/modbus-map.md`. The one exception: the read-only probe's `--extended` flag.
+1. **Write allowlist.** The app may write only the intended allowlist of the selected board profile, and only once that profile is verified (`BoardProfile.may_write`). `mwh298`: coil 0 (power) and holding registers 0–4 (operating mode, power mode, three setpoints). `mwh366`: power and fan speed selection (`power_mode`). Never write service parameters, the slave number, forced defrost or factory reset. Widening an allowlist needs an approved OpenSpec change. `tests/unit/test_boards.py` pins both.
+2. **Unverified map.** Until the Verification table on the board's page (`docs/boards/<key>.md`) is filled in for the AXCR21V and the profile is marked verified, nothing may write to the pump. Both profiles ship unverified, and the code refuses every write while a profile is unverified.
+3. **Bus rules.** The selected board's read shapes and allowed first addresses (`mwh298`: 48 bits or exactly 3 registers; `mwh366`: 48 bits or up to 8 registers), at least 60 ms apart, one master. Details in `docs/modbus-map.md` and `docs/boards/<key>.md`. The one exception: the read-only probe's `--extended` flag, which exists for `mwh298` only.
 4. **Live hardware needs permission.** Any command that reaches the real pump or gateway, even read-only, needs the user's go-ahead in that session. Follow `.claude/skills/live-probe/SKILL.md`.
 
 ## Git
@@ -52,7 +52,8 @@ Model roles are defined in `docs/ways-of-working.md` (Model roles): *reasoning* 
 
 | What | Where |
 |---|---|
-| Register map, bus rules, write policy, verification status | `docs/modbus-map.md` (tables rendered from `app/modbus/registers.py`) |
+| Transport, bus rules, decoding, write policy | `docs/modbus-map.md` |
+| Registers, read rules, faults and verification status per board | `docs/boards/<key>.md` (tables rendered from the profiles in `app/modbus/boards/`) |
 | Reference unit: board, header, DIP switches, protocol family | `docs/hardware/mwh366-v9.md` |
 | Units, signs, naming, MQTT conventions | `docs/domain-conventions.md` |
 | Decisions and open questions | `docs/design-decisions.md` |

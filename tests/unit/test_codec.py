@@ -1,11 +1,19 @@
 """Tests for raw <-> engineering value conversion."""
 
+from dataclasses import replace
+
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
+from app.modbus.boards import PROFILES, mwh298, mwh366
 from app.modbus.codec import decode, encode
-from app.modbus.registers import get
+from app.modbus.model import Verification
+
+M298 = mwh298.PROFILE
+# Encoding only works for a verified profile, and none ships verified.
+V298 = replace(M298, verification=Verification.VERIFIED)
+V366 = replace(mwh366.PROFILE, verification=Verification.VERIFIED)
 
 
 @pytest.mark.parametrize(
@@ -22,7 +30,7 @@ from app.modbus.registers import get
     ],
 )
 def test_decode(key, raw, expected):
-    assert decode(get(key), raw) == expected
+    assert decode(M298.register(key), raw) == expected
 
 
 @pytest.mark.parametrize(
@@ -40,7 +48,7 @@ def test_decode(key, raw, expected):
     ],
 )
 def test_encode(key, value, raw):
-    assert encode(get(key), value) == raw
+    assert encode(V298, key, value) == raw
 
 
 @pytest.mark.parametrize(
@@ -58,18 +66,41 @@ def test_encode(key, value, raw):
 )
 def test_encode_rejects_invalid_values(key, value):
     with pytest.raises(ValueError):
-        encode(get(key), value)
+        encode(V298, key, value)
 
 
 @pytest.mark.parametrize("key", ["forced_defrost", "factory_reset", "pump_mode", "defrost_exit_temp", "inlet_temp"])
 def test_encode_refuses_points_off_the_allowlist(key):
     with pytest.raises(PermissionError):
-        encode(get(key), 1)
+        encode(V298, key, 1)
+
+
+def test_encode_for_mwh366_uses_the_mwh298_power_mode_range():
+    assert encode(V366, "power_mode", 1) == 1  # silence, as observed on the reference unit
+    assert encode(V366, "power", True) == 1
+    with pytest.raises(ValueError):
+        encode(V366, "power_mode", 4)
+    with pytest.raises(PermissionError):
+        encode(V366, "operating_mode", 1)  # writable on mwh298, not on mwh366's allowlist
+    with pytest.raises(PermissionError):
+        encode(V366, "unit_id", 2)
+
+
+def test_encode_unknown_key_raises():
+    with pytest.raises(KeyError):
+        encode(V298, "nope", 1)
+
+
+@pytest.mark.parametrize("profile", PROFILES.values(), ids=list(PROFILES))
+def test_shipped_profiles_refuse_every_encode(profile):
+    for register in profile.registers:
+        with pytest.raises(PermissionError):
+            encode(profile, register.key, 1)
 
 
 @pytest.mark.parametrize("key", ["target_temp_auto", "target_temp_heating", "target_temp_cooling"])
 @given(data=st.data())
 def test_setpoint_round_trip(key, data):
-    register = get(key)
+    register = M298.register(key)
     raw = data.draw(st.integers(register.raw_min, register.raw_max).filter(lambda r: (r - register.raw_min) % 2 == 0))
-    assert encode(register, decode(register, raw)) == raw
+    assert encode(V298, key, decode(register, raw)) == raw

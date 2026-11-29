@@ -26,25 +26,25 @@ To find your family, read the model printed on the main control board. Reports f
 ## Hardware
 
 - **Heat pump**: one of the models above.
-- **Gateway**: an RS485-to-Ethernet gateway in Modbus TCP to RTU mode, serial 9600 8N1. The reference setup uses a Waveshare RS485 TO ETH.
+- **Gateway**: an RS485 gateway, serial 9600 8N1, either in Modbus TCP to RTU mode or transparent (then pass `--framing rtu` to the probe). The reference setup uses a USR-WIFI232-610 in transparent TCP server mode on port 502.
 - **Wiring**: the header is labelled `B A G +12V`. Connect A and B to the gateway and unplug the stock WiFi module, because the pump allows only one Modbus master.
 
 Opening the unit exposes mains voltage and may affect the warranty.
 
 ## Register map
 
-[docs/modbus-map.md](docs/modbus-map.md) holds the full map, the bus rules and the write policy. It is not yet verified on the reference unit.
+[docs/modbus-map.md](docs/modbus-map.md) holds the transport, the bus rules and the write policy. The registers of each board family are on [docs/boards/mwh366.md](docs/boards/mwh366.md) (the default, incomplete until the vendor table is found) and [docs/boards/mwh298.md](docs/boards/mwh298.md). Neither is verified on the reference unit, so the app writes nothing to the pump.
 
 ## Verifying your heat pump
 
-The register map has not been checked against a TiLAB AXCR21V yet. A read-only probe reads every block once and prints the raw and decoded values so you can compare them with the pump's display. It never writes to the pump.
+No board map has been checked against a TiLAB AXCR21V yet. A read-only probe reads every block once and prints the raw and decoded values so you can compare them with the pump's display. It never writes to the pump.
 
 Before you run it, unplug the stock WiFi module, stop the controller container and make sure no other client is connected to the gateway. The probe asks you to confirm this (`--yes` skips the prompt).
 
 From a checkout:
 
 ```bash
-uv run python -m app.modbus.probe <host> --extended --output probe.json
+uv run python -m app.modbus.probe <host> --output probe.json
 ```
 
 From the Docker image:
@@ -53,9 +53,9 @@ From the Docker image:
 docker run --rm -it --network host lerebel103/fairland-rs485-ha-controller .venv/bin/python -m app.modbus.probe <host>
 ```
 
-`--extended` also reads the blocks outside the vendor's allowed first addresses; their values are reported as unverified. `--output` saves a JSON transcript, which holds no host name. Run with `--help` for the exit statuses.
+`--framing rtu` sends RTU frames over TCP, for a gateway that passes bytes through instead of converting Modbus TCP (if the probe gets no reply at all, check this first). `--keep-going` reads every block even after repeated failures. `--restore-unit-id` (with `--framing rtu`) accepts a reply whose first byte was lost on the bus, only when the restored frame matches the request and its CRC; such blocks are marked repaired. `--board` selects the board family (`mwh366`, the default, or `mwh298`; `--help` lists them) and with it the read plan, the unit id default and range, and the register names in the report. `--extended` also reads the blocks outside the vendor's allowed first addresses; it exists for `mwh298` only, and its values are reported as unverified. `--output` saves a JSON transcript, which holds no host name. Run with `--help` for the exit statuses.
 
-Record the results in the verification table in [docs/modbus-map.md](docs/modbus-map.md#verification-on-the-axcr21v), with the date, and keep the transcript as evidence.
+Record the results in the verification table on your board's page, for example [docs/boards/mwh366.md](docs/boards/mwh366.md#verification-on-the-axcr21v), with the date, and keep the transcript as evidence.
 
 ## Quick start
 
@@ -84,7 +84,7 @@ The project is spec-driven with [OpenSpec](https://github.com/Fission-AI/OpenSpe
 - [AGENTS.md](AGENTS.md): safety rules, git policy, the plan/execute workflow and cost rules. `CLAUDE.md` imports it.
 - `openspec/`: `specs/` is what is built, `changes/` is work in flight, `config.yaml` holds project rules. [docs/roadmap.md](docs/roadmap.md) lists what is planned.
 - [docs/ways-of-working.md](docs/ways-of-working.md): the plan/execute/review lifecycle, roles, severities, definition of done and the GitHub settings to apply.
-- [docs/](docs/): `modbus-map.md`, `domain-conventions.md`, `design-decisions.md`, `architecture.md`, `dev-workflow.md`.
+- [docs/](docs/): `modbus-map.md`, `boards/`, `domain-conventions.md`, `design-decisions.md`, `architecture.md`, `dev-workflow.md`.
 - `.claude/skills/` and `.kiro/skills/`: the `openspec-*` skills, plus `modbus-register`, `live-probe` and `release` in `.claude/skills/`.
 - `.claude/agents/`: read-only reviewer subagents `code-reviewer` and `safety-reviewer`.
 - `.github/`: PR template, review instructions for GitHub Copilot, and a branch ruleset for `main`.

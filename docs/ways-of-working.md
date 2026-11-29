@@ -49,7 +49,7 @@ New session, coding model, `openspec-apply-change`. It reads the change folder a
 ### 3. Review
 
 1. `make check` must be green.
-2. Run `code-reviewer` always, and `safety-reviewer` when the diff touches `app/modbus/`, `app/control/`, command handling in `app/ha/`, scripts that open a connection, or `docs/modbus-map.md`. Give each only the worktree path, branch, change name and diff base (the PR's target branch, `main` unless the change is stacked). In Claude Code they run as subagents; elsewhere paste the reviewer file into a fresh session.
+2. Run `code-reviewer` always, and `safety-reviewer` when the diff touches `app/modbus/`, `app/control/`, command handling in `app/ha/`, scripts that open a connection, `docs/modbus-map.md` or `docs/boards/`. Give each only the worktree path, branch, change name and diff base (the PR's target branch, `main` unless the change is stacked). In Claude Code they run as subagents; elsewhere paste the reviewer file into a fresh session.
 3. Triage every finding (below) and fix what is accepted.
 4. If a blocker or major finding was raised, the same reviewer checks the fixes once. No third round: what is still open goes to the maintainer with both positions.
 5. Save reports under `.agents/reviews/<branch>/` (local) and put a short summary in the PR description.
@@ -105,7 +105,7 @@ Outcomes are fixed, declined (with the reason) or deferred (with where it is tra
 
 - No write outside the allowlist; every write goes through `codec.encode` and is read back.
 - No write path reachable while the map is unverified.
-- Reads use fixed block shapes from allowed first addresses (the probe's `--extended` blocks in `docs/modbus-map.md` are the one exception); requests serialised and at least 60 ms apart; only the Modbus client builds requests.
+- Reads follow the selected board's read rules (the `mwh298` probe's `--extended` blocks are the one exception); requests serialised and at least 60 ms apart; only the Modbus client builds requests.
 - Home Assistant commands are validated (type, range, allowed values) before they reach state or the pump.
 - Failure leaves the pump alone: no retry storm, bounded backoff, no write replayed after a reconnect without re-reading state.
 

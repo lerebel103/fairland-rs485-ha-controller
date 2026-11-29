@@ -1,0 +1,122 @@
+== Summary: compare with the pump display ==
+power (coil 0)  raw 1  on
+running (discrete input 0)  raw 1  on
+operating_mode  raw 1  heating
+power_mode  raw 3  turbo
+target_temp_heating  raw 112  26.0 °C
+inlet_temp  raw 108  24.0 °C
+outlet_temp  raw 112  26.0 °C
+ambient_temp  raw 96  18.0 °C
+estimated compressor power  1261 W (estimated: current x PFC voltage)
+
+== Active faults ==
+E3  protection  No water flow
+DI60  failure  Unknown fault at discrete input 60
+F1  failure  Compressor drive module failure
+
+== Standard blocks ==
+[ok] coil 0-47
+  raw bits: 10000100 01000000 00000000 00000000 00000000 00000000
+  0  power  Power switch  raw 1  on
+  1  forced_defrost  Compulsory defrosting  raw 0  off  (Write 1 to enter. Not written by the app.)
+  2  factory_reset  Restore factory values  raw 0  off  (Marked reserved by the vendor. Never write.)
+  other bits set: 5, 9
+[ok] discrete_input 0-47
+  raw bits: 11000000 00000000 10000000 00000000 00000000 00000000
+  0  running  On/off state  raw 1  on
+  1  defrosting  Defrosting  raw 1  on
+  2  din1  Digital input DIN1  raw 0  off  (Function unverified.)
+  3  din2  Digital input DIN2  raw 0  off  (Function unverified.)
+  4  din3  Digital input DIN3  raw 0  off  (Function unverified.)
+  5  din4  Digital input DIN4  raw 0  off  (Function unverified.)
+  6  din5  Digital input DIN5  raw 0  off  (Function unverified.)
+  7  out1  Output OUT1  raw 0  off  (Function unverified.)
+  8  out2  Output OUT2  raw 0  off  (Function unverified.)
+  9  out3  Output OUT3  raw 0  off  (Function unverified.)
+  10  out4  Output OUT4  raw 0  off  (Function unverified.)
+  11  out5  Output OUT5  raw 0  off  (Function unverified.)
+  12  out6  Output OUT6  raw 0  off  (Function unverified.)
+  13  out7  Output OUT7  raw 0  off  (Function unverified.)
+  14  out8  Output OUT8  raw 0  off  (Function unverified.)
+  15  out9  Output OUT9  raw 0  off  (Function unverified.)
+  16  fault_indicator  Malfunction / protection indicator  raw 1  on  (Some boards leave this at 0; combine with the fault block (48-95).)
+  17  compressor_demand  Compressor running demand  raw 0  off
+  other bits set: none
+[ok] discrete_input 48-95
+  raw bits: 00010000 00001000 00000000 00000000 01000000 00000000
+  see Active faults
+[ok] holding 0-2
+  0  operating_mode  Function selection  raw 1  heating  (0 auto, 1 heating, 2 cooling.)
+  1  power_mode  Working mode selection  raw 3  turbo  (0 smart, 1 silence, 2 super silence (community), 3 turbo (not on all models).)
+  2  target_temp_auto  Auto mode target temperature  raw 112  26.0 °C
+[ok] holding 3-5
+  3  target_temp_heating  Heating mode target temperature  raw 112  26.0 °C
+  4  target_temp_cooling  Cooling mode target temperature  raw 100  20.0 °C
+  5  pump_mode  Water pump working mode (P0)  raw 0  (0 continuous, 1 water temperature control, 2 time / water temperature control.)
+[ok] holding 6-8
+  6  pump_time  Water pump working time (P1)  raw 0  0 min SUSPECT (outside raw range)
+  7  defrost_interval  Compressor run time before defrost  raw 0  0 min SUSPECT (outside raw range)
+  8  defrost_entry_temp  Defrost entry temperature (P3)  raw 0  -30.0 °C SUSPECT (outside raw range)
+[ok] holding 9-11
+  9  defrost_max_time  Maximum defrost run time (P4)  raw 0  0 min SUSPECT (outside raw range)
+  10  defrost_exit_temp  Defrost exit temperature (P5)  raw 0  -30.0 °C SUSPECT (outside raw range)
+  11  -  raw 0
+[ok] holding 12-14
+  12  -  raw 0
+  13  -  raw 7
+  14  -  raw 0
+[refused: exception 0x02] holding 15-17
+[ok] holding 18-20
+  18  eev_superheat_cooling  Expansion valve superheat, cooling  raw 0  -30.0 °C SUSPECT (outside raw range)
+  19  -  raw 0
+  20  -  raw 0
+[ok] input 0-2
+  0  compressor_speed_pct  Compressor running speed  raw 50  50 %
+  1  compressor_target_freq  Compressor target frequency  raw 0  0 Hz
+  2  pfc_voltage  PFC voltage  raw 238  238 V
+[ok] input 3-5
+  3  inlet_temp  Water inlet temperature (AIN1)  raw 108  24.0 °C
+  4  outlet_temp  Water outlet temperature (AIN2)  raw 112  26.0 °C
+  5  ambient_temp  Ambient temperature (AIN7)  raw 96  18.0 °C
+[ok] input 6-8
+  6  exhaust_temp  Gas exhaust temperature (AIN5)  raw 300  150.0 °C SUSPECT (implausible temperature)
+  7  evaporator_coil_temp  Outer coil temperature, evaporator (AIN3)  raw 0  -30.0 °C
+  8  suction_temp  Gas return temperature (AIN6)  raw 0  -30.0 °C
+[ok] input 9-11
+  9  exchanger_coil_temp  Inner coil temperature, heat exchanger (AIN4)  raw 0  -30.0 °C
+  10  compressor_freq  Compressor frequency  raw 0  0 Hz
+  11  compressor_current  Compressor current  raw 53  5.3 A
+[failed: no reply] input 12-14
+
+== Extended blocks (outside the vendor's allowed first addresses; unverified) ==
+[ok] holding 24-26
+  24  -  raw 0
+  25  power_off_memory  Power-off restart memory  raw 0  (1 restores the pre-power-down state.)
+  26  -  raw 0
+[ok] input 15-17
+  15  auto_temp_min  Auto setpoint lower limit  raw 0  -30.0 °C SUSPECT (0 means unsupported)  (InverX only; reads 0 where unsupported.)
+  16  auto_temp_max  Auto setpoint upper limit  raw 84  12.0 °C  (InverX only; reads 0 where unsupported.)
+  17  heating_temp_min  Heating setpoint lower limit  raw 0  -30.0 °C SUSPECT (0 means unsupported)  (InverX only; reads 0 where unsupported.)
+[ok] input 18-20
+  18  heating_temp_max  Heating setpoint upper limit  raw 0  -30.0 °C SUSPECT (0 means unsupported)  (InverX only; reads 0 where unsupported.)
+  19  cooling_temp_min  Cooling setpoint lower limit  raw 0  -30.0 °C SUSPECT (0 means unsupported)  (InverX only; reads 0 where unsupported.)
+  20  cooling_temp_max  Cooling setpoint upper limit  raw 0  -30.0 °C SUSPECT (0 means unsupported)  (InverX only; reads 0 where unsupported.)
+[ok] input 21-23
+  21  -  raw 86
+  22  -  raw 49
+  23  -  raw 46
+[failed: gateway exception (exception 0x0B)] input 24-26
+[not attempted] input 27-29
+[ok] input 30-32
+  30  -  raw 238
+  31  -  raw 5
+  32  -  raw 0
+board version (unverified)  low byte: "V1.??"  two bytes: ".V.1..????"
+model code (unverified)  low byte: "????"  two bytes: "????????"
+supply voltage (unverified)  raw 238
+compressor restart delay s (unverified)  raw 5
+
+== Result ==
+standard: 13 ok, 1 refused, 1 failed, 0 not attempted
+extended: 5 ok, 0 refused, 1 failed, 1 not attempted
+run ended: aborted after consecutive failures

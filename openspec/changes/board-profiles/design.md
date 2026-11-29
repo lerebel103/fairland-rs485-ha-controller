@@ -13,7 +13,7 @@ The reference unit has an MWH366-V9 board, a different protocol family from the 
 - **Profiles are data, validated at construction.** A frozen dataclass per family, built at import. An inconsistent profile fails import, so it cannot ship. Alternative considered: YAML profiles loaded at runtime; rejected because code gives type checking, test pinning and no parsing layer.
 - **Verification gates writes.** `Register.app_writable` becomes the *intended* allowlist. `BoardProfile.may_write(key)` is true only when the profile is verified. Both profiles ship unverified, which enforces safety rule 2 in code.
 - **`registers.py` is removed, not kept as a shim.** Every importer is changed in this change.
-- **The MWH366 probe plan is provisional.** With the table unknown, it reads holding and input registers 0–31 in blocks of 8, plus holding 200–207. That is within the vendor's rules for this family (at most 8 consecutive, any first address). Unserved addresses are expected to come back as refused.
+- **The MWH366 probe plan is provisional.** With the table unknown, it reads holding and input registers 0–32 in blocks of 3, plus holding 200–202. (Changed 2026-11-29 from blocks of 8: on the reference unit no 8-register read was ever answered, while reads of 1 and 3 were.) That is within the vendor's rules for this family (at most 8 consecutive, any first address). Unserved addresses are expected to come back as refused.
 - **`min_gap_s` stays 60 ms for `mwh366`.** The visible part of its protocol header states no gap; the MWH298 figure is kept as the conservative choice.
 
 ## Files
@@ -27,7 +27,9 @@ The reference unit has an MWH366-V9 board, a different protocol family from the 
 | `app/modbus/registers.py` | delete |
 | `app/modbus/faults.py` | modify: only `decode_faults` remains |
 | `app/modbus/codec.py` | modify |
-| `app/modbus/readonly_link.py` | modify |
+| `app/modbus/readonly_link.py` | modify (also: `Framing`, `open_client` framing and `trace_packet`, disconnect-counter override, `repaired` and `unconfirmed` block marks) |
+| `app/modbus/rtu_repair.py` | create: `UnitIdRestorer`, `crc16`, `expected_reply_len` (added 2026-11-29) |
+| `tests/unit/test_rtu_repair.py` | create |
 | `app/modbus/probe.py` | modify |
 | `app/modbus/probe_report.py` | modify |
 | `scripts/render_modbus_map.py` | modify: render per board |
@@ -136,13 +138,13 @@ def get_profile(key: str) -> BoardProfile     # KeyError("unknown board '<key>';
 
 `mwh366.py` exports `PROFILE`:
 
-- `registers`, all `Evidence.VENDOR`:
-  - coils: `power` 0 (app_writable), `forced_defrost` 1, `factory_reset` 2 (both device-writable only, notes as in `mwh298`).
-  - discrete inputs: `running` 0, `defrosting` 1, `din1`–`din5` 2–6, `out1`–`out4` 7–10 (notes "Function unverified." on DIN and OUT).
-  - holding: `power_mode` 1, name "Fan speed selection", raw 0–2, app_writable, notes "0 silence, 1 smart, 2 turbo (not on all models)."; `unit_id` 200, name "Slave number", raw 1–16, device-writable only, notes "Never written by the app."
-- `read_rules`: `ReadRules(48, (0, 48), 8, False, None, 0.06)`.
-- `value_names`: `power_mode` {0 silence, 1 smart, 2 turbo}. `setpoint_by_operating_mode`, `faults`, `text_fields`, `raw_fields`, `probe_extended_blocks`: empty. `fault_block_start`: `None`.
-- `probe_blocks`: coil 0 (48); discrete inputs 0, 48 (48); holding 0, 8, 16, 24, 200 (8); input 0, 8, 16, 24 (8).
+*Revised 2026-11-29 after live probing (see `docs/boards/mwh366.md`): the reference unit's MWH366-V9 serves the MWH298 map, so the profile is built from `mwh298`.*
+
+- `registers`: every `mwh298` register, copied with `dataclasses.replace` and `app_writable` kept only for `power` and `power_mode`; plus `unit_id` holding 200 ("Slave number", raw 1–16, device-writable only, reads 0 on the AXCR21V), `supply_voltage` input 30 (V) and `compressor_restart_delay` input 31 (s), both `Evidence.COMMUNITY` from the older vendor table revision.
+- `power_mode` keeps the `mwh298` name, raw range 0–3 and value names (0 smart, 1 silence, 2 super silence, 3 turbo): on the reference unit smart read 0 and silence read 1, contradicting the MWH366 header (0 silence, 1 smart, 2 turbo).
+- `read_rules`: `ReadRules(48, (0, 48), 8, False, None, 0.06)` from the MWH366 header.
+- `value_names`, `setpoint_by_operating_mode`, `faults` and `fault_block_start` (48): those of `mwh298`. `text_fields`, `raw_fields`, `probe_extended_blocks`: empty.
+- `probe_blocks`: coil 0 (48); discrete inputs 0, 48 (48); holding 0, 3, …, 30, 200 (3); input 0, 3, …, 30 (3).
 - `default_unit_id` 1, `unit_id_range` (1, 16), `verification` UNVERIFIED, `boards` ("MWH366", "MWH367", "MWH381"), `example_models` ("TiLAB TurboSilence AXCR21V",).
 
 ## `app/modbus/codec.py` and `faults.py`
@@ -216,10 +218,20 @@ For `--board mwh298` the report must be identical to today's apart from the new 
 
 One PR. No deployed controller exists, so there is nothing to migrate at runtime. Transcripts written by format version 1 are not read by any code.
 
+## Probe link options (added 2026-11-29)
+
+Added during live probing through a transparent gateway (USR-WIFI232-610), with the maintainer's approval. Spec: readonly-probe 3.5, 3.7 to 3.11 and 5.5 to 5.7.
+
+- `--framing tcp|rtu` (default `tcp`). `open_client` passes `FramerType.SOCKET` or `FramerType.RTU` to `AsyncModbusTcpClient`. RTU replies are matched by order.
+- `open_client` sets the pymodbus transaction manager's `max_until_disconnect` and `count_until_disconnect` to 10**9, so the library never closes the connection after repeated timeouts. It raises `RuntimeError` if pymodbus renames them.
+- `--keep-going`: `run_probe(keep_going=True)` skips the abort after two consecutive failed blocks. A lost connection still ends the run.
+- `--restore-unit-id` (needs `--framing rtu`): `rtu_repair.UnitIdRestorer` is installed as `trace_packet`. When a received buffer is one byte short and becomes a frame with the request's function code (or its exception), the implied byte count and a valid CRC once the unit id is prepended, it returns the restored frame and counts it. It returns `b""` to hold back a buffer that is still too short, and otherwise returns the data unchanged. It never changes what is sent. `ReadOnlyLink(repaired_count=...)` marks `BlockResult.repaired`.
+- `ReadOnlyLink(order_matched=True)` (RTU framing) marks every ok block after the run's first no-reply failure as `BlockResult.unconfirmed`: a late reply can shift every later reply by one block, and nothing shows when the shift ends. Values that repeat at the same address across runs remain good evidence, because a shift would move them between addresses. The report labels it, the transcript records it, and the exit status counts it as not ok.
+
 ## Open Questions
 
-- The full MWH366 register table (vendor document being sought; first probe run pending).
-- Whether the MWH366 family uses the same fault block as MWH298. Until known, no fault table is defined for it.
+- The vendor's full MWH366 register table (still being sought). Live probing of the reference unit showed the MWH298 map, faults included (E3 at discrete input 51); MWH367 and MWH381 boards are untested.
+- Why the reference setup's gateway loses the first byte of every reply (missing bus bias or gateway turnaround). Not blocking; see `docs/boards/mwh366.md`.
 
 ## Test strategy
 

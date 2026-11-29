@@ -1,133 +1,25 @@
-"""Modbus register map for the Fairland MWH216 / MWH298 control board.
+"""Board profile for the Fairland MWH216 / MWH298 control boards.
 
-This module is the single source of truth for the map. `docs/modbus-map.md` is
-rendered from it (`make modbus-map`) and a test fails when the two drift apart.
-
-Nothing here performs I/O. Provenance of every entry and the open questions for
-the TiLAB AXCR21V are recorded in `docs/modbus-map.md`.
+The register map was built from the vendor protocol for these boards and from
+community implementations. Provenance of every entry is recorded in
+`docs/boards/mwh298.md`. Nothing here performs I/O.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass
-from enum import IntEnum, StrEnum
-
-
-class Table(StrEnum):
-    """The four Modbus data tables."""
-
-    COIL = "coil"
-    DISCRETE_INPUT = "discrete_input"
-    INPUT = "input"
-    HOLDING = "holding"
-
-
-class Codec(StrEnum):
-    """How a raw register value maps to an engineering value."""
-
-    BOOL = "bool"
-    RAW = "raw"
-    TEMP_TYPE1 = "temp_type1"  # degC = (raw - 60) / 2
-    TEMP_TYPE2 = "temp_type2"  # degC = raw / 2
-    DECI = "deci"  # value = raw / 10
-
-
-class Evidence(StrEnum):
-    """Where an entry comes from. None of it is verified on the AXCR21V yet."""
-
-    VENDOR_FIELD = "vendor+field"  # vendor protocol table, and used by a community implementation
-    VENDOR = "vendor"  # vendor protocol table only
-    COMMUNITY = "community"  # community implementation only; absent from the vendor table
-
-
-class OperatingMode(IntEnum):
-    """Holding register 0."""
-
-    AUTO = 0
-    HEATING = 1
-    COOLING = 2
-
-
-class PowerMode(IntEnum):
-    """Holding register 1. The vendor table names 0, 1 and 3; 2 comes from community use."""
-
-    SMART = 0
-    SILENCE = 1
-    SUPER_SILENCE = 2
-    TURBO = 3
-
-
-READ_FUNCTION_CODE: dict[Table, int] = {
-    Table.COIL: 0x01,
-    Table.DISCRETE_INPUT: 0x02,
-    Table.HOLDING: 0x03,
-    Table.INPUT: 0x04,
-}
-
-WRITE_FUNCTION_CODE: dict[Table, int] = {
-    Table.COIL: 0x05,
-    Table.HOLDING: 0x06,
-}
-
-# Vendor rule: a read must start on an allowed first address and use a fixed count
-# (48 for coils and discrete inputs, 3 for input and holding registers). Any other
-# shape "may return incorrect data".
-READ_BLOCK_SIZE: dict[Table, int] = {
-    Table.COIL: 48,
-    Table.DISCRETE_INPUT: 48,
-    Table.INPUT: 3,
-    Table.HOLDING: 3,
-}
-
-# First addresses the vendor table labels as allowed for a read (bus rule 1).
-STANDARD_BLOCK_STARTS: dict[Table, tuple[int, ...]] = {
-    Table.COIL: (0,),
-    Table.DISCRETE_INPUT: (0, 48),
-    Table.HOLDING: (0, 3, 6, 9, 12, 15, 18),
-    Table.INPUT: (0, 3, 6, 9, 12),
-}
-
-# Vendor rule: at least 60 ms between two requests from the master.
-MIN_REQUEST_GAP_S = 0.06
-
-DEFAULT_UNIT_ID = 1
-
-
-@dataclass(frozen=True, slots=True)
-class Register:
-    """One addressable point in the map."""
-
-    key: str
-    table: Table
-    address: int
-    name: str
-    codec: Codec = Codec.RAW
-    unit: str = ""
-    raw_min: int | None = None
-    raw_max: int | None = None
-    raw_step: int = 1
-    device_writable: bool = False
-    app_writable: bool = False
-    evidence: Evidence = Evidence.VENDOR
-    notes: str = ""
-
-    def __post_init__(self) -> None:
-        if self.address < 0:
-            raise ValueError(f"{self.key}: negative address")
-        if self.device_writable and self.table not in WRITE_FUNCTION_CODE:
-            raise ValueError(f"{self.key}: {self.table} is a read-only table")
-        if self.app_writable and not self.device_writable:
-            raise ValueError(f"{self.key}: app_writable requires device_writable")
-        if self.app_writable and self.table is Table.HOLDING and (self.raw_min is None or self.raw_max is None):
-            raise ValueError(f"{self.key}: an app-writable holding register needs a raw range")
-        if self.table in (Table.COIL, Table.DISCRETE_INPUT) and self.codec is not Codec.BOOL:
-            raise ValueError(f"{self.key}: bit tables use the bool codec")
-
-    @property
-    def block_start(self) -> int:
-        """First address of the fixed-size read block that contains this register."""
-        size = READ_BLOCK_SIZE[self.table]
-        return self.address - self.address % size
+from app.modbus.model import (
+    BlockDef,
+    BoardProfile,
+    Codec,
+    Evidence,
+    Fault,
+    FaultKind,
+    ReadRules,
+    Register,
+    Table,
+    TextField,
+    Verification,
+)
 
 
 def _coil(key: str, address: int, name: str, **kw) -> Register:
@@ -283,6 +175,7 @@ REGISTERS: tuple[Register, ...] = (
         codec=_T1,
         unit="°C",
         evidence=Evidence.COMMUNITY,
+        zero_means_unsupported=True,
         notes="InverX only; reads 0 where unsupported.",
     ),  # fmt: skip
     _ir(
@@ -292,6 +185,7 @@ REGISTERS: tuple[Register, ...] = (
         codec=_T1,
         unit="°C",
         evidence=Evidence.COMMUNITY,
+        zero_means_unsupported=True,
         notes="InverX only; reads 0 where unsupported.",
     ),  # fmt: skip
     _ir(
@@ -301,6 +195,7 @@ REGISTERS: tuple[Register, ...] = (
         codec=_T1,
         unit="°C",
         evidence=Evidence.COMMUNITY,
+        zero_means_unsupported=True,
         notes="InverX only; reads 0 where unsupported.",
     ),  # fmt: skip
     _ir(
@@ -310,6 +205,7 @@ REGISTERS: tuple[Register, ...] = (
         codec=_T1,
         unit="°C",
         evidence=Evidence.COMMUNITY,
+        zero_means_unsupported=True,
         notes="InverX only; reads 0 where unsupported.",
     ),  # fmt: skip
     _ir(
@@ -319,6 +215,7 @@ REGISTERS: tuple[Register, ...] = (
         codec=_T1,
         unit="°C",
         evidence=Evidence.COMMUNITY,
+        zero_means_unsupported=True,
         notes="InverX only; reads 0 where unsupported.",
     ),  # fmt: skip
     _ir(
@@ -328,21 +225,103 @@ REGISTERS: tuple[Register, ...] = (
         codec=_T1,
         unit="°C",
         evidence=Evidence.COMMUNITY,
+        zero_means_unsupported=True,
         notes="InverX only; reads 0 where unsupported.",
     ),  # fmt: skip
 )
 
-BY_KEY: dict[str, Register] = {r.key: r for r in REGISTERS}
 
-# The complete set of points the app may ever write. Changing it needs an approved spec.
-APP_WRITABLE_KEYS: frozenset[str] = frozenset(r.key for r in REGISTERS if r.app_writable)
+_P = FaultKind.PROTECTION
 
+FAULTS: dict[int, Fault] = {
+    f.address: f
+    for f in (
+        Fault(48, "E0", "Unknown code E0"),
+        Fault(49, "E1", "High pressure protection"),
+        Fault(50, "E2", "Low pressure protection"),
+        Fault(51, "E3", "No water flow", _P),
+        Fault(52, "E4", "3-phase sequence protection (three-phase units only)"),
+        Fault(53, "E5", "Power supply outside operating range", _P),
+        Fault(54, "E6", "Insufficient water flow, excessive inlet/outlet temperature difference", _P),
+        Fault(55, "E7", "Water outlet temperature too high or too low"),
+        Fault(56, "E8", "High exhaust temperature protection"),
+        Fault(57, "E9", "Unknown code E9"),
+        Fault(58, "EA", "Evaporator overheat protection (cooling mode)"),
+        Fault(59, "Eb", "Ambient temperature too high or too low", _P),
+        Fault(61, "Ed", "Anti-freezing reminder", _P),
+        Fault(64, "P0", "Controller communication failure"),
+        Fault(65, "P1", "Water inlet temperature sensor failure"),
+        Fault(66, "P2", "Water outlet temperature sensor failure"),
+        Fault(67, "P3", "Gas exhaust temperature sensor failure"),
+        Fault(68, "P4", "Evaporator coil temperature sensor failure"),
+        Fault(69, "P5", "Gas return temperature sensor failure"),
+        Fault(70, "P6", "Cooling coil temperature sensor failure"),
+        Fault(71, "P7", "Ambient temperature sensor failure"),
+        Fault(72, "P8", "Cooling plate sensor failure"),
+        Fault(73, "P9", "Current sensor failure"),
+        Fault(74, "PA", "Restart memory failure"),
+        Fault(80, "F0", "Unknown code F0"),
+        Fault(81, "F1", "Compressor drive module failure"),
+        Fault(82, "F2", "PFC module failure"),
+        Fault(83, "F3", "Compressor start failure"),
+        Fault(84, "F4", "Compressor running failure"),
+        Fault(85, "F5", "Inverter board over-current protection"),
+        Fault(86, "F6", "Inverter board overheat protection"),
+        Fault(87, "F7", "Current protection"),
+        Fault(88, "F8", "Cooling plate overheat protection"),
+        Fault(89, "F9", "Fan motor failure"),
+        Fault(90, "FA", "PFC module over-current protection"),
+        Fault(91, "Fb", "Power filter board no-power protection"),
+    )
+}
 
-def get(key: str) -> Register:
-    """Return the register with this key, or raise KeyError."""
-    return BY_KEY[key]
+_H, _I, _C, _D = Table.HOLDING, Table.INPUT, Table.COIL, Table.DISCRETE_INPUT
 
-
-def by_table(table: Table) -> tuple[Register, ...]:
-    """All registers of one table, in address order."""
-    return tuple(sorted((r for r in REGISTERS if r.table is table), key=lambda r: r.address))
+PROFILE = BoardProfile(
+    key="mwh298",
+    name="MWH216 / MWH298",
+    boards=("MWH216", "MWH298"),
+    example_models=("Fairland InverX", "Fairland Inverter Plus", "Pool Systems IPS Pro"),
+    default_unit_id=1,
+    unit_id_range=(1, 247),
+    read_rules=ReadRules(
+        bit_count=48,
+        bit_starts=(0, 48),
+        register_max_count=3,
+        register_fixed_count=True,
+        register_starts={_H: (0, 3, 6, 9, 12, 15, 18), _I: (0, 3, 6, 9, 12)},
+        min_gap_s=0.06,
+    ),
+    registers=REGISTERS,
+    value_names={
+        "operating_mode": {0: "auto", 1: "heating", 2: "cooling"},
+        "power_mode": {0: "smart", 1: "silence", 2: "super silence", 3: "turbo"},
+    },
+    setpoint_by_operating_mode={0: "target_temp_auto", 1: "target_temp_heating", 2: "target_temp_cooling"},
+    faults=FAULTS,
+    fault_block_start=48,
+    probe_blocks=(
+        BlockDef(_C, 0, 48),
+        BlockDef(_D, 0, 48),
+        BlockDef(_D, 48, 48),
+        *(BlockDef(_H, s, 3) for s in (0, 3, 6, 9, 12, 15, 18)),
+        *(BlockDef(_I, s, 3) for s in (0, 3, 6, 9, 12)),
+    ),
+    probe_extended_blocks=(
+        BlockDef(_H, 24, 3),
+        *(BlockDef(_I, s, 3) for s in (15, 18, 21, 24, 27, 30)),
+    ),
+    text_fields=(
+        TextField("board version (unverified)", _I, 21, 25),
+        TextField("model code (unverified)", _I, 26, 29),
+    ),
+    raw_fields=(
+        TextField("supply voltage (unverified)", _I, 30, 30),
+        TextField("compressor restart delay s (unverified)", _I, 31, 31),
+    ),
+    verification=Verification.UNVERIFIED,
+    sources=(
+        "Fairland MWH216 / MWH298 Modbus protocol",
+        "community implementations listed in docs/boards/mwh298.md",
+    ),
+)

@@ -13,7 +13,7 @@
 
 - [ ] `make check` green locally
 - [ ] Every acceptance criterion in scope has a test that fails without the change
-- [ ] Docs updated where facts changed (`docs/modbus-map.md`, `docs/design-decisions.md`, `AGENTS.md`)
+- [ ] Docs updated where facts changed (`docs/modbus-map.md`, `docs/boards/`, `docs/design-decisions.md`, `AGENTS.md`)
 
 Not tested or deferred:
 

@@ -5,7 +5,7 @@ Planned changes, in order. Each becomes an OpenSpec change (`openspec/changes/<n
 | # | Change name | Purpose | Status |
 |---|---|---|---|
 | 001 | `readonly-probe` | A read-only command-line probe that reads every block through the gateway and prints raw and decoded values, to verify the map on the AXCR21V | done (archived; PR open) |
-| 002 | `board-profiles` | Board families as selectable profiles (registers, read rules, mode values, faults, write allowlist); an MWH366 profile for the reference unit; the probe reads the selected board | planning |
+| 002 | `board-profiles` | Board families as selectable profiles (registers, read rules, mode values, faults, write allowlist); an MWH366 profile for the reference unit; the probe reads the selected board | in progress |
 | 003 | `modbus-client` | Async client: fixed block reads, request spacing, allowlisted writes with read-back, reconnect and backoff | planned |
 | 004 | `config-and-state` | Config loading and validation, `AppState`, debounced persistence of settings to `config.yaml` | planned |
 | 005 | `poll-loop` | Poll loop, immutable snapshots, command queue | planned |

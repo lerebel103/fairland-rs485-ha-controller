@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from app.modbus.registers import Codec, Register
+from app.modbus.model import BoardProfile, Codec, Register
 
 
 def decode(register: Register, raw: int | bool) -> float | int | bool:
@@ -21,14 +21,16 @@ def decode(register: Register, raw: int | bool) -> float | int | bool:
     raise ValueError(f"{register.key}: unsupported codec {register.codec}")
 
 
-def encode(register: Register, value: float | int | bool) -> int:
+def encode(profile: BoardProfile, key: str, value: float | int | bool) -> int:
     """Convert an engineering value into the raw value to write.
 
-    Raises PermissionError when the app is not allowed to write the register and
-    ValueError when the value is outside the register's range or off its step.
+    Raises KeyError for a key the profile does not define, PermissionError unless the
+    profile is verified and the register is on its intended allowlist, and ValueError
+    when the value is outside the register's range or off its step.
     """
-    if not register.app_writable:
-        raise PermissionError(f"{register.key}: not on the app write allowlist")
+    register = profile.register(key)
+    if not profile.may_write(key):
+        raise PermissionError(f"{key}: writes are not permitted on board {profile.key} ({profile.verification.value})")
 
     match register.codec:
         case Codec.BOOL:

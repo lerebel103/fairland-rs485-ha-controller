@@ -9,7 +9,7 @@ The probe SHALL connect to the gateway from command-line arguments alone, with n
 
 #### Scenario: 1.2
 - **WHEN** the probe runs
-- **THEN** the system SHALL accept the TCP port, the Modbus unit id and the reply timeout as optional command-line arguments, defaulting to port 4196, the selected board's default unit id and a timeout of 3 seconds.
+- **THEN** the system SHALL accept the TCP port, the Modbus unit id and the reply timeout as optional command-line arguments, defaulting to port 4196, the selected board's default unit id and a timeout of 3 seconds, and SHALL accept the framing (`tcp` or `rtu`) as an optional command-line argument, defaulting to `tcp`, and the keep-going (Requirement 5.7) and restore-unit-id (Requirement 3.9) flags.
 
 #### Scenario: 1.3
 - **WHEN** the port is outside 1–65535, the unit id is outside the selected board's unit id range, or the timeout is outside 0.5–30 seconds
@@ -51,8 +51,20 @@ The probe SHALL follow the selected board's bus rules for read shapes, first add
 - **THEN** the system SHALL wait at least the selected board's minimum request gap between the end of one request (reply received or timeout elapsed) and the start of the next.
 
 #### Scenario: 3.5
-- **WHEN** the probe runs
-- **THEN** the system SHALL use Modbus TCP framing (MBAP header with transaction ids), not RTU over TCP, and SHALL rely on the Modbus library to match each reply to its request by transaction id, so that a reply is never attributed to another request.
+- **WHEN** the probe runs with the default framing
+- **THEN** the system SHALL use Modbus TCP framing (MBAP header with transaction ids) and SHALL rely on the Modbus library to match each reply to its request by transaction id, so that a reply is never attributed to another request.
+
+#### Scenario: 3.8
+- **WHEN** the probe runs with `rtu` framing
+- **THEN** the system SHALL send Modbus RTU frames (unit id, PDU and CRC) over the TCP connection, for a gateway that passes bytes through unchanged, and SHALL match each reply to its request by order. Order matching is unambiguous only when the previous request was answered; Requirement 3.11 covers the block after a timeout.
+
+#### Scenario: 3.9
+- **WHEN** the probe runs with `rtu` framing and the restore-unit-id flag, and a reply is one byte short
+- **THEN** the system SHALL prepend the request's unit id and accept the reply only if the restored frame has the request's function code (or its exception code), the byte count the request implies and a valid CRC, SHALL otherwise treat the reply as it would without the flag, and SHALL mark every block accepted this way as repaired in the report and the transcript.
+
+#### Scenario: 3.10
+- **WHEN** the restore-unit-id flag is given without `rtu` framing
+- **THEN** the system SHALL exit with status 2 and a message naming both options, without opening a connection.
 
 #### Scenario: 3.6
 - **WHEN** a block's outcome is failed for any reason other than connection lost
@@ -60,7 +72,61 @@ The probe SHALL follow the selected board's bus rules for read shapes, first add
 
 #### Scenario: 3.7
 - **WHEN** the probe runs
-- **THEN** the system SHALL NOT retry a block, whatever its outcome, and SHALL disable the Modbus library's automatic retries and automatic reconnection.
+- **THEN** the system SHALL NOT retry a block, whatever its outcome, and SHALL disable the Modbus library's automatic retries, its automatic reconnection, and its closing of the connection after repeated timeouts, so that only Requirement 5 decides when a run ends.
+
+#### Scenario: 3.11
+- **WHEN** the probe runs with `rtu` framing and a block's outcome is ok after any earlier block in the run failed with no reply
+- **THEN** the system SHALL mark that block as unconfirmed in the report (its block line, and every summary item and active fault decoded from it) and in the transcript, because a late reply can shift every later reply by one block and nothing in the replies shows when that ends, and SHALL count it as not ok for the exit status (Requirement 9.1).
+
+### Requirement: Reading the standard blocks (R5)
+The probe SHALL read every standard block once and record each block's outcome.
+
+#### Scenario: 5.1
+- **WHEN** the probe runs
+- **THEN** the system SHALL read every standard block exactly once, in the order of the selected board's probe plan.
+
+#### Scenario: 5.2
+- **WHEN** a block's outcome is ok
+- **THEN** the system SHALL record the raw value of every address in the block, including addresses that are reserved or absent from the map.
+
+#### Scenario: 5.3
+- **WHEN** a block's outcome is refused
+- **THEN** the system SHALL record the Modbus exception code and continue with the next block.
+
+#### Scenario: 5.4
+- **WHEN** a block's outcome is failed
+- **THEN** the system SHALL record the reason and continue with the next block, subject to criterion 5.
+
+#### Scenario: 5.5
+- **WHEN** two blocks in a row have the outcome failed and the keep-going flag is absent
+- **THEN** the system SHALL abort the run, record every block not yet read as not attempted, and still produce the report. A refused block does not count towards this limit and resets the count.
+
+#### Scenario: 5.6
+- **WHEN** the connection is lost during the run
+- **THEN** the system SHALL NOT reconnect. The block in progress is recorded as failed; when the loss is noticed between two blocks, the next block is recorded as failed. All later blocks are recorded as not attempted. This applies with or without the keep-going flag.
+
+#### Scenario: 5.7
+- **WHEN** the keep-going flag is given
+- **THEN** the system SHALL NOT abort the run for consecutive failed blocks, SHALL attempt every block in the plan once, and SHALL report the run as complete unless Requirement 5.6 or an interrupt ends it; the exit status still follows Requirement 9.1.
+
+### Requirement: Exit status (R9)
+The probe SHALL exit with a status that says whether the run was complete and its evidence saved.
+
+#### Scenario: 9.1
+- **WHEN** the probe runs
+- **THEN** the system SHALL choose the exit status by the first of these rules that applies:
+  1. status 130 when the maintainer interrupted the run, at any point from the confirmation prompt onwards;
+  2. status 2 when the run could not start: invalid arguments, a declined or impossible confirmation, an existing output path, or a failed connection;
+  3. status 1 when any standard block is refused, failed, not attempted or unconfirmed (Requirement 3.11), or a requested transcript could not be written;
+  4. status 0 otherwise.
+
+#### Scenario: 9.2
+- **WHEN** the probe runs
+- **THEN** the system SHALL NOT let the outcome of any extended block affect the exit status.
+
+#### Scenario: 9.3
+- **WHEN** the maintainer interrupts the run after the connection is open
+- **THEN** the system SHALL stop sending requests, close the connection, and produce the report and any requested transcript for the blocks read so far before exiting.
 
 ### Requirement: Reading the extended blocks (R6)
 The probe SHALL read the extended blocks only when asked, after the standard blocks, and report them as unverified.
@@ -94,7 +160,7 @@ The probe SHALL save the run as a machine-readable transcript that contains no s
 
 #### Scenario: 8.1
 - **WHEN** an output path is given
-- **THEN** the system SHALL write a JSON transcript to that path containing exactly: a transcript format version of 2, the probe version, the board key, the start time in UTC, the port, unit id and timeout, whether the extended flag was set, how the run ended (complete, aborted after consecutive failures, aborted on connection loss, or interrupted), and for every block in the run its table, first address, count, whether it is extended, outcome, failure reason or exception code if any, and raw values.
+- **THEN** the system SHALL write a JSON transcript to that path containing exactly: a transcript format version of 2, the probe version, the board key, the start time in UTC, the port, unit id and timeout, whether the extended flag was set, how the run ended (complete, aborted after consecutive failures, aborted on connection loss, or interrupted), and for every block in the run its table, first address, count, whether it is extended, outcome, failure reason or exception code if any, whether it was repaired (Requirement 3.9), whether it is unconfirmed (Requirement 3.11), and raw values.
 
 #### Scenario: 8.2
 - **WHEN** the probe runs

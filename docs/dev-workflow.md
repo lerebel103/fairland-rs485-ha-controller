@@ -14,7 +14,7 @@ Run from the repo root or from a worktree. Each worktree gets its own `.venv` on
 ```
 make check        # ruff check, ruff format --check, Modbus map doc check, tests with coverage
 make format       # apply formatting and safe lint fixes
-make modbus-map   # re-render docs/modbus-map.md after changing app/modbus/registers.py or faults.py
+make modbus-map   # re-render docs/boards/*.md after changing a profile in app/modbus/boards/
 ```
 
 ## Worktrees
