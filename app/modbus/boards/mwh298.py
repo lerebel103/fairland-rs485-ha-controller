@@ -7,6 +7,8 @@ community implementations. Provenance of every entry is recorded in
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 from app.modbus.model import (
     BlockDef,
     BoardProfile,
@@ -42,7 +44,7 @@ _FIELD = Evidence.VENDOR_FIELD
 _T1 = Codec.TEMP_TYPE1
 _T2 = Codec.TEMP_TYPE2
 
-REGISTERS: tuple[Register, ...] = (
+_MAP: tuple[Register, ...] = (
     # ---- Coils (read 0x01, write 0x05) ----
     _coil("power", 0, "Power switch", app_writable=True, evidence=_FIELD),
     _coil("forced_defrost", 1, "Compulsory defrosting", notes="Write 1 to enter. Not written by the app."),
@@ -233,6 +235,21 @@ REGISTERS: tuple[Register, ...] = (
 
 _P = FaultKind.PROTECTION
 
+# The vendor's fixed read shapes cannot reach these (holding 25, and the InverX-only setpoint limits,
+# which only the probe's --extended flag reads), so the poll plan leaves them out.
+_NOT_POLLED = frozenset(
+    {
+        "power_off_memory",
+        "auto_temp_min",
+        "auto_temp_max",
+        "heating_temp_min",
+        "heating_temp_max",
+        "cooling_temp_min",
+        "cooling_temp_max",
+    }
+)
+REGISTERS: tuple[Register, ...] = tuple(replace(r, poll=False) if r.key in _NOT_POLLED else r for r in _MAP)
+
 FAULTS: dict[int, Fault] = {
     f.address: f
     for f in (
@@ -301,6 +318,13 @@ PROFILE = BoardProfile(
     faults=FAULTS,
     fault_block_start=48,
     probe_blocks=(
+        BlockDef(_C, 0, 48),
+        BlockDef(_D, 0, 48),
+        BlockDef(_D, 48, 48),
+        *(BlockDef(_H, s, 3) for s in (0, 3, 6, 9, 12, 15, 18)),
+        *(BlockDef(_I, s, 3) for s in (0, 3, 6, 9, 12)),
+    ),
+    poll_blocks=(
         BlockDef(_C, 0, 48),
         BlockDef(_D, 0, 48),
         BlockDef(_D, 48, 48),

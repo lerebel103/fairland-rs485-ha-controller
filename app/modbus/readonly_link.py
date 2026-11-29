@@ -215,21 +215,26 @@ class ReadOnlyLink:
             self._connection_lost = True
             return _failed(spec, FailReason.CONNECTION_LOST)
 
-        if reply.isError():
-            code = reply.exception_code
-            if code in GATEWAY_EXCEPTION_CODES:
-                return _failed(spec, FailReason.GATEWAY_EXCEPTION, code)
-            return BlockResult(spec, Outcome.REFUSED, exception_code=code)
+        return classify_reply(spec, reply)
 
-        if spec.table in BIT_TABLES:
-            if len(reply.bits) < spec.count:
-                return _failed(spec, FailReason.WRONG_LENGTH)
-            values = tuple(int(bool(b)) for b in reply.bits[: spec.count])
-        else:
-            if len(reply.registers) != spec.count:
-                return _failed(spec, FailReason.WRONG_LENGTH)
-            values = tuple(int(r) for r in reply.registers)
-        return BlockResult(spec, Outcome.OK, values=values)
+
+def classify_reply(spec: BlockSpec, reply: Any) -> BlockResult:
+    """Turn a pymodbus read reply into a block result: ok, refused, or failed (gateway exception, wrong length)."""
+    if reply.isError():
+        code = reply.exception_code
+        if code in GATEWAY_EXCEPTION_CODES:
+            return _failed(spec, FailReason.GATEWAY_EXCEPTION, code)
+        return BlockResult(spec, Outcome.REFUSED, exception_code=code)
+
+    if spec.table in BIT_TABLES:
+        if len(reply.bits) < spec.count:
+            return _failed(spec, FailReason.WRONG_LENGTH)
+        values = tuple(int(bool(b)) for b in reply.bits[: spec.count])
+    else:
+        if len(reply.registers) != spec.count:
+            return _failed(spec, FailReason.WRONG_LENGTH)
+        values = tuple(int(r) for r in reply.registers)
+    return BlockResult(spec, Outcome.OK, values=values)
 
 
 def _failed(spec: BlockSpec, reason: FailReason, exception_code: int | None = None) -> BlockResult:

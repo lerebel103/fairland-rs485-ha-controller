@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import math
+
 from app.modbus.model import BoardProfile, Codec, Register
 
 
@@ -44,6 +46,8 @@ def encode(profile: BoardProfile, key: str, value: float | int | bool) -> int:
         case _:
             raise ValueError(f"{register.key}: codec {register.codec} is read-only")
 
+    if not math.isfinite(scaled):
+        raise ValueError(f"{register.key}: {value!r} is not a finite number")
     raw = round(scaled)
     if raw != scaled:
         raise ValueError(f"{register.key}: {value!r} is finer than the register resolution")

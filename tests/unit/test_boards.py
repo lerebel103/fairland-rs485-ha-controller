@@ -215,3 +215,46 @@ def test_every_plan_block_has_a_count_the_read_rules_allow(profile):
         assert profile.read_rules.count_allowed(block)
     for block in profile.probe_blocks:
         assert profile.read_rules.allows(block)
+
+
+# ---- poll plans (B7) ------------------------------------------------------------
+
+
+@pytest.mark.parametrize("profile", PROFILES.values(), ids=list(PROFILES))
+def test_poll_plan_satisfies_the_read_rules(profile):
+    assert profile.poll_blocks
+    assert all(profile.read_rules.allows(b) for b in profile.poll_blocks)
+    assert len(set(profile.poll_blocks)) == len(profile.poll_blocks)
+
+
+@pytest.mark.parametrize("profile", PROFILES.values(), ids=list(PROFILES))
+def test_poll_plan_covers_every_pollable_and_every_intended_writable_register(profile):
+    for r in profile.registers:
+        if r.poll or r.app_writable:
+            assert profile.covered_by_poll(r), r.key
+        if r.poll is False:
+            assert not r.app_writable
+
+
+def test_mwh366_poll_plan_is_pinned():
+    assert M366.poll_blocks == (
+        BlockDef(C, 0, 48),
+        BlockDef(D, 0, 48),
+        BlockDef(D, 48, 48),
+        *(BlockDef(H, s, 3) for s in (0, 3, 6, 9, 17, 25)),
+        *(BlockDef(I, s, 3) for s in (0, 3, 6, 9, 12, 15, 18, 30)),
+    )
+    assert [r.key for r in M366.registers if not r.poll] == ["unit_id"]
+
+
+def test_mwh298_poll_plan_is_the_vendor_fixed_shapes():
+    assert M298.poll_blocks == M298.probe_blocks
+    assert {r.key for r in M298.registers if not r.poll} == {
+        "power_off_memory",
+        "auto_temp_min",
+        "auto_temp_max",
+        "heating_temp_min",
+        "heating_temp_max",
+        "cooling_temp_min",
+        "cooling_temp_max",
+    }

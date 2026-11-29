@@ -46,6 +46,7 @@ _ADDED = (
         raw_min=1,
         raw_max=16,
         device_writable=True,
+        poll=False,
         notes="From the MWH366 header. Reads 0 on the AXCR21V. Never written by the app.",
     ),
     Register(
@@ -70,7 +71,7 @@ _ADDED = (
 
 
 def _from_mwh298(register: Register) -> Register:
-    return replace(register, app_writable=register.app_writable and register.key in _INTENDED_WRITABLE)
+    return replace(register, app_writable=register.app_writable and register.key in _INTENDED_WRITABLE, poll=True)
 
 
 REGISTERS: tuple[Register, ...] = tuple(_from_mwh298(r) for r in mwh298.REGISTERS) + _ADDED
@@ -104,6 +105,16 @@ PROFILE = BoardProfile(
         *(BlockDef(_I, s, 3) for s in _REGISTER_STARTS),
     ),
     probe_extended_blocks=(),
+    # The smallest plan of 3-register blocks covering every mapped register except the slave number.
+    # No refusals are recorded on the reference unit, so the plan follows the mapped registers
+    # rather than the 0-32 probe sweep.
+    poll_blocks=(
+        BlockDef(_C, 0, 48),
+        BlockDef(_D, 0, 48),
+        BlockDef(_D, 48, 48),
+        *(BlockDef(_H, s, 3) for s in (0, 3, 6, 9, 17, 25)),
+        *(BlockDef(_I, s, 3) for s in (0, 3, 6, 9, 12, 15, 18, 30)),
+    ),
     text_fields=(),
     raw_fields=(),
     verification=Verification.UNVERIFIED,

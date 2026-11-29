@@ -1,0 +1,315 @@
+"""The controller's single Modbus sender (spec modbus-client).
+
+`ModbusClient` is the only code that builds requests for the controller. It serialises every
+request behind one lock and one clock (the board's minimum gap, reads and writes alike), polls the
+profile's `poll_blocks` into immutable snapshots, reconnects on demand with exponential backoff,
+and writes only what `codec.encode` permits, confirming each write by reading the value back.
+
+`ReadOnlyLink`, used by the probe, is a separate class on purpose: its guarantee that no write is
+reachable stays easy to see. Only reply classification and the connection helper are shared.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import time
+from collections.abc import Awaitable, Callable, Mapping
+from dataclasses import dataclass
+from datetime import UTC, datetime
+from enum import StrEnum
+from types import MappingProxyType
+from typing import Any, Protocol
+
+from pymodbus.exceptions import ConnectionException, ModbusException
+
+from app.modbus import codec
+from app.modbus.model import BIT_TABLES, BlockDef, BoardProfile, Table
+from app.modbus.readonly_link import (
+    GATEWAY_EXCEPTION_CODES,
+    QUIET_AFTER_FAILURE_S,
+    READ_METHODS,
+    BlockResult,
+    BlockSpec,
+    FailReason,
+    Framing,
+    Outcome,
+    classify_reply,
+    open_client,
+)
+
+BACKOFF_START_S = 1.0
+BACKOFF_MAX_S = 60.0
+DEFAULT_TIMEOUT_S = 3.0
+
+
+class ModbusLink(Protocol):
+    """The part of pymodbus' AsyncModbusTcpClient that the controller uses."""
+
+    @property
+    def connected(self) -> bool: ...
+    async def read_coils(self, address: int, *, count: int, device_id: int) -> Any: ...
+    async def read_discrete_inputs(self, address: int, *, count: int, device_id: int) -> Any: ...
+    async def read_holding_registers(self, address: int, *, count: int, device_id: int) -> Any: ...
+    async def read_input_registers(self, address: int, *, count: int, device_id: int) -> Any: ...
+    async def write_coil(self, address: int, value: bool, *, device_id: int) -> Any: ...
+    async def write_register(self, address: int, value: int, *, device_id: int) -> Any: ...
+    def close(self) -> None: ...
+
+
+Connector = Callable[[], Awaitable[ModbusLink]]
+
+REFUSED = "refused"  # `WriteResult.reason` when the pump answered a write with an exception
+
+
+@dataclass(frozen=True, slots=True)
+class PollSnapshot:
+    """One poll cycle. A register in a block that did not answer cleanly is absent, never stale."""
+
+    values: Mapping[str, int | bool]  # raw values by register key; bits as bool
+    blocks: tuple[BlockResult, ...]
+    taken_at: datetime  # UTC, when the poll started
+    complete: bool  # every block answered and none is unconfirmed
+
+
+class WriteStatus(StrEnum):
+    CONFIRMED = "confirmed"
+    MISMATCH = "mismatch"
+    FAILED = "failed"
+
+
+@dataclass(frozen=True, slots=True)
+class WriteResult:
+    key: str
+    status: WriteStatus
+    written: int  # the raw value sent
+    read_back: int | None = None  # the raw value read back; set for CONFIRMED and MISMATCH
+    reason: str | None = None  # a `FailReason` value or "refused"; set for FAILED
+    exception_code: int | None = None
+
+
+class ModbusClient:
+    def __init__(
+        self,
+        profile: BoardProfile,
+        *,
+        host: str = "",
+        port: int = 502,
+        unit_id: int | None = None,
+        framing: Framing = Framing.TCP,
+        timeout: float = DEFAULT_TIMEOUT_S,
+        connector: Connector | None = None,
+        sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
+        monotonic: Callable[[], float] = time.monotonic,
+        now: Callable[[], datetime] = lambda: datetime.now(UTC),
+    ) -> None:
+        self._profile = profile
+        self._unit_id = profile.default_unit_id if unit_id is None else unit_id
+        low, high = profile.unit_id_range
+        if not low <= self._unit_id <= high:
+            raise ValueError(f"unit id {self._unit_id} is outside {low}..{high} for board {profile.key}")
+        self._framing = framing
+        self._connector: Connector = connector or (lambda: open_client(host, port, timeout, framing))  # type: ignore[return-value]
+        self._sleep = sleep
+        self._monotonic = monotonic
+        self._now = now
+
+        self._lock = asyncio.Lock()
+        self._client: ModbusLink | None = None
+        self._last_end: float | None = None
+        self._next_attempt_at = 0.0
+        self._backoff_s = BACKOFF_START_S
+        self._timed_out = False  # a request timed out on this connection
+        self._unproven = False  # connected, but no request answered yet
+
+    @property
+    def profile(self) -> BoardProfile:
+        return self._profile
+
+    @property
+    def connected(self) -> bool:
+        return self._client is not None and self._client.connected
+
+    def close(self) -> None:
+        self._drop()
+
+    # ---- reads ---------------------------------------------------------------------------
+
+    async def read_block(self, block: BlockDef) -> BlockResult:
+        """Read one block of the poll plan; ValueError (and nothing sent) for any other block.
+
+        Every plan block satisfies the board's read rules (B7.1), so a block off the plan is either
+        forbidden by the rules or a read the controller never needs.
+        """
+        if block not in self._profile.poll_blocks:
+            raise ValueError(f"block {block} is not in the poll plan of board {self._profile.key}")
+        async with self._lock:
+            self._flush_stale_stream()
+            return await self._read_locked(_spec(block))
+
+    async def poll(self) -> PollSnapshot:
+        """Read every block of the poll plan, in order, and return what answered cleanly."""
+        taken_at = self._now()
+        async with self._lock:
+            self._flush_stale_stream()
+        results: list[BlockResult] = []
+        lost = False
+        for block in self._profile.poll_blocks:
+            spec = _spec(block)
+            if lost:
+                results.append(_failed(spec, FailReason.CONNECTION_LOST))
+                continue
+            async with self._lock:
+                result = await self._read_locked(spec)
+            lost = result.reason is FailReason.CONNECTION_LOST
+            results.append(result)
+        return self._snapshot(results, taken_at)
+
+    def _snapshot(self, results: list[BlockResult], taken_at: datetime) -> PollSnapshot:
+        values: dict[str, int | bool] = {}
+        for result in results:
+            if result.outcome is not Outcome.OK or result.unconfirmed or result.values is None:
+                continue
+            spec = result.spec
+            for register in self._profile.registers:
+                if register.table is spec.table and spec.start <= register.address < spec.start + spec.count:
+                    raw = result.values[register.address - spec.start]
+                    values[register.key] = bool(raw) if spec.table in BIT_TABLES else raw
+        complete = all(r.outcome is Outcome.OK and not r.unconfirmed for r in results)
+        return PollSnapshot(MappingProxyType(values), tuple(results), taken_at, complete)
+
+    async def _read_locked(self, spec: BlockSpec) -> BlockResult:
+        if not await self._ensure_connected():
+            return _failed(spec, FailReason.CONNECTION_LOST)
+        await self._wait_gap()
+        assert self._client is not None
+        method = getattr(self._client, READ_METHODS[spec.table])
+        try:
+            reply = await method(spec.start, count=spec.count, device_id=self._unit_id)
+        except ConnectionException, OSError:
+            return self._after_loss(spec)
+        except ModbusException:
+            result = _failed(spec, FailReason.NO_REPLY)
+        else:
+            result = classify_reply(spec, reply)
+            if result.outcome is Outcome.OK and self._framing is Framing.RTU and self._timed_out:
+                # Replies are matched by order: after a timeout this one may answer an earlier request.
+                result = BlockResult(spec, Outcome.OK, values=result.values, unconfirmed=True)
+        self._last_end = self._monotonic()
+        if result.outcome in (Outcome.OK, Outcome.REFUSED):
+            self._request_answered()
+        if result.reason is FailReason.NO_REPLY:
+            self._timed_out = True
+        if result.outcome is Outcome.FAILED:
+            await self._sleep(QUIET_AFTER_FAILURE_S)
+        return result
+
+    # ---- connection ----------------------------------------------------------------------
+
+    async def _ensure_connected(self) -> bool:
+        """Connected now, or one reconnect attempt if the backoff wait has elapsed."""
+        if self._client is not None and self._client.connected:
+            return True
+        self._drop()
+        if self._monotonic() < self._next_attempt_at:
+            return False
+        try:
+            self._client = await self._connector()
+        except Exception:  # noqa: BLE001 - whatever the connector raises, the attempt failed
+            self._back_off()
+            return False
+        self._timed_out = False
+        self._unproven = True  # the backoff resets only once a request is answered on this connection
+        return True
+
+    def _back_off(self) -> None:
+        self._next_attempt_at = self._monotonic() + self._backoff_s
+        self._backoff_s = min(self._backoff_s * 2, BACKOFF_MAX_S)
+
+    def _request_answered(self) -> None:
+        self._unproven = False
+        self._backoff_s = BACKOFF_START_S
+
+    def _flush_stale_stream(self) -> None:
+        """With RTU framing a late reply may be taken for the next request's; reopening flushes the stream."""
+        if self._framing is Framing.RTU and self._timed_out:
+            self._drop()
+
+    def _drop(self) -> None:
+        if self._client is not None:
+            self._client.close()
+        self._client = None
+        self._timed_out = False
+
+    def _after_loss(self, spec: BlockSpec) -> BlockResult:
+        self._drop()
+        self._last_end = self._monotonic()
+        if self._unproven:
+            self._back_off()  # lost before any request was answered: the link is not healthy yet
+        else:
+            self._next_attempt_at = self._last_end + QUIET_AFTER_FAILURE_S  # the quiet period, as after a failure
+        return _failed(spec, FailReason.CONNECTION_LOST)
+
+    async def _wait_gap(self) -> None:
+        if self._last_end is None:
+            return
+        remaining = self._profile.read_rules.min_gap_s - (self._monotonic() - self._last_end)
+        if remaining > 0:
+            await self._sleep(remaining)
+
+    # ---- writes --------------------------------------------------------------------------
+
+    async def write(self, key: str, value: float | int | bool) -> WriteResult:
+        """Write one allowlisted register once, then read it back.
+
+        Raises PermissionError (profile unverified or key off its allowlist) or ValueError (bad
+        value) before any I/O, connecting included. A write is never retried: after a timeout it
+        may have been applied, and with one master a mismatch is reported instead of repaired.
+        """
+        raw = codec.encode(self._profile, key, value)
+        register = self._profile.register(key)
+        block = self._profile.poll_block_for(register)
+        if block is None:  # unreachable for a validated profile; refuse rather than write blind
+            raise PermissionError(f"{key}: not covered by the poll plan, so a write cannot be read back")
+
+        async with self._lock:
+            self._flush_stale_stream()
+            if not await self._ensure_connected():
+                return WriteResult(key, WriteStatus.FAILED, raw, reason=FailReason.CONNECTION_LOST)
+            await self._wait_gap()
+            assert self._client is not None
+            try:
+                if register.table is Table.COIL:
+                    reply = await self._client.write_coil(register.address, bool(raw), device_id=self._unit_id)
+                else:
+                    reply = await self._client.write_register(register.address, raw, device_id=self._unit_id)
+            except ConnectionException, OSError:
+                self._after_loss(_spec(block))
+                return WriteResult(key, WriteStatus.FAILED, raw, reason=FailReason.CONNECTION_LOST)
+            except ModbusException:
+                self._last_end = self._monotonic()
+                self._timed_out = True
+                await self._sleep(QUIET_AFTER_FAILURE_S)
+                return WriteResult(key, WriteStatus.FAILED, raw, reason=FailReason.NO_REPLY)
+            self._last_end = self._monotonic()
+            self._request_answered()
+            if reply.isError():
+                code = reply.exception_code
+                await self._sleep(QUIET_AFTER_FAILURE_S)
+                reason = FailReason.GATEWAY_EXCEPTION if code in GATEWAY_EXCEPTION_CODES else REFUSED
+                return WriteResult(key, WriteStatus.FAILED, raw, reason=reason, exception_code=code)
+
+            back = await self._read_locked(_spec(block))
+        if back.outcome is not Outcome.OK or back.unconfirmed or back.values is None:
+            reason = back.reason.value if back.reason else REFUSED
+            return WriteResult(key, WriteStatus.FAILED, raw, reason=reason, exception_code=back.exception_code)
+        read_back = back.values[register.address - block.start]
+        status = WriteStatus.CONFIRMED if read_back == raw else WriteStatus.MISMATCH
+        return WriteResult(key, status, raw, read_back=read_back)
+
+
+def _spec(block: BlockDef) -> BlockSpec:
+    return BlockSpec(block.table, block.start, block.count)
+
+
+def _failed(spec: BlockSpec, reason: FailReason) -> BlockResult:
+    return BlockResult(spec, Outcome.FAILED, reason=reason)

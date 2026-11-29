@@ -1,4 +1,4 @@
-"""Test doubles for the read-only probe: no test opens a socket or really sleeps."""
+"""Test doubles for the probe and the controller client: no test opens a socket or really sleeps."""
 
 from __future__ import annotations
 
@@ -43,6 +43,11 @@ def error(code: int) -> Action:
     return Action("error", code)
 
 
+def ack() -> Action:
+    """A normal reply to a write."""
+    return Action("ack")
+
+
 def no_reply() -> Action:
     return Action("no_reply")
 
@@ -58,6 +63,7 @@ class Call:
     count: int
     device_id: int
     time: float
+    value: Any = None  # the value of a write
 
 
 _MEMBERS = {
@@ -104,9 +110,9 @@ class FakeClient:
     def close(self) -> None:
         self.closed += 1
 
-    async def _call(self, method: str, address: int, count: int, device_id: int) -> Any:
+    async def _call(self, method: str, address: int, count: int, device_id: int, value: Any = None) -> Any:
         index = len(self.calls)
-        self.calls.append(Call(method, address, count, device_id, self._clock.now))
+        self.calls.append(Call(method, address, count, device_id, self._clock.now, value))
         if self._on_request is not None:
             self._on_request(index)
         action = self._actions.pop(0)
@@ -117,6 +123,8 @@ class FakeClient:
                 return SimpleNamespace(isError=lambda: False, bits=padded)
             case "registers":
                 return SimpleNamespace(isError=lambda: False, registers=action.payload)
+            case "ack":
+                return SimpleNamespace(isError=lambda: False)
             case "error":
                 return SimpleNamespace(isError=lambda: True, exception_code=action.payload)
             case "no_reply":
@@ -137,6 +145,16 @@ class FakeClient:
 
     async def read_input_registers(self, address: int, *, count: int, device_id: int) -> Any:
         return await self._call("read_input_registers", address, count, device_id)
+
+
+class FakeWritableClient(FakeClient):
+    """Adds the two write calls the controller client uses. The probe's fake deliberately lacks them."""
+
+    async def write_coil(self, address: int, value: bool, *, device_id: int) -> Any:
+        return await self._call("write_coil", address, 1, device_id, value)
+
+    async def write_register(self, address: int, value: int, *, device_id: int) -> Any:
+        return await self._call("write_register", address, 1, device_id, value)
 
 
 class FakeLink:

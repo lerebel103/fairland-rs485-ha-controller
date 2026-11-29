@@ -112,6 +112,7 @@ def render_read_rules(profile: BoardProfile) -> str:
             "Unit id default and range",
             f"{profile.default_unit_id}, {profile.unit_id_range[0]} to {profile.unit_id_range[1]}",
         ),
+        ("Poll plan (table first address (count))", _plan(profile.poll_blocks)),
         ("Probe plan (table first address (count))", _plan(profile.probe_blocks)),
         ("Extended probe plan", _plan(profile.probe_extended_blocks)),
     ]

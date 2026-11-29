@@ -14,7 +14,7 @@ Home Assistant  <--MQTT discovery/state/commands-->  app/ha/        MQTT client,
                                                  RS485 gateway  --RS485 Modbus RTU-->  heat pump (unit 1)
 ```
 
-- `app/modbus/`: each board family is an immutable profile in `app/modbus/boards/` (registers, read rules, mode names, faults, probe plan, write allowlist), built from the types in `model.py` and validated at import. The profile is data; the codec is pure; the client owns block reads, request spacing, reconnect and backoff. No other module builds a Modbus request.
+- `app/modbus/`: each board family is an immutable profile in `app/modbus/boards/` (registers, read rules, mode names, faults, probe plan, write allowlist), built from the types in `model.py` and validated at import. The profile is data; the codec is pure; the client (`app/modbus/client.py`, `ModbusClient`) is the only sender: it owns block reads, polling of the profile's `poll_blocks` into immutable `PollSnapshot`s, request spacing, demand-driven reconnect with backoff, and allowlisted writes confirmed by read-back. No other module builds a Modbus request. The probe keeps its own read-only `ReadOnlyLink`; only reply classification and the connection helper are shared.
 - `app/control/`: polls the pump on an interval, applies queued commands, builds an immutable snapshot for publishing.
 - `app/ha/`: MQTT discovery, state publishing, command validation. A command is validated (type, range, allowed values) before it touches state or the pump.
 - `app/state/` and `app/config.py`: runtime state; settings changed from Home Assistant are persisted to `config.yaml` and exposed as entities.

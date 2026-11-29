@@ -104,3 +104,10 @@ def test_setpoint_round_trip(key, data):
     register = M298.register(key)
     raw = data.draw(st.integers(register.raw_min, register.raw_max).filter(lambda r: (r - register.raw_min) % 2 == 0))
     assert encode(V298, key, decode(register, raw)) == raw
+
+
+@pytest.mark.parametrize("value", [float("inf"), float("-inf"), float("nan")])
+@pytest.mark.parametrize("key", ["target_temp_auto", "power_mode"])
+def test_encode_refuses_a_non_finite_value_with_value_error(key, value):
+    with pytest.raises(ValueError, match="finite"):
+        encode(V298, key, value)
