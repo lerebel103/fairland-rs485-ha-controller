@@ -1,6 +1,6 @@
 # Agent instructions for the Fairland RS485 HA controller
 
-A Docker service that bridges Fairland-built pool heat pumps to Home Assistant over the RS485 port on their control board: Modbus TCP to an RS485 gateway on one side, MQTT discovery on the other. 100 % local. Developed and verified on one unit, a TiLAB TurboSilence AXCR21V; never claim support for other models beyond `README.md`.
+A Docker service that bridges Fairland-built pool heat pumps to Home Assistant over the RS485 port on their control board: Modbus TCP to an RS485 gateway on one side, MQTT discovery on the other. 100 % local. Developed and verified on one unit, a TiLAB TurboSilence AXCR21V with an MWH366-V9 control board (`docs/hardware/mwh366-v9.md`); never claim support for other models beyond `README.md`.
 
 This file is the single source of agent instructions for Claude Code, Kiro and GitHub Copilot. `CLAUDE.md` imports it.
 
@@ -53,6 +53,7 @@ Model roles are defined in `docs/ways-of-working.md` (Model roles): *reasoning* 
 | What | Where |
 |---|---|
 | Register map, bus rules, write policy, verification status | `docs/modbus-map.md` (tables rendered from `app/modbus/registers.py`) |
+| Reference unit: board, header, DIP switches, protocol family | `docs/hardware/mwh366-v9.md` |
 | Units, signs, naming, MQTT conventions | `docs/domain-conventions.md` |
 | Decisions and open questions | `docs/design-decisions.md` |
 | Intended code structure | `docs/architecture.md` |

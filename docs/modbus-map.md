@@ -2,6 +2,8 @@
 
 The register map for Fairland pool heat pumps with an MWH216 or MWH298 control board. The project's reference unit is a TiLAB TurboSilence AXCR21V, a rebadged Fairland.
 
+**Board mismatch found 2026-11-29.** The reference unit has an MWH366-V9 board, which belongs to a different Fairland protocol family (MWH366 / MWH367 / MWH381). This map describes the MWH216 / MWH298 family. Known differences are in `docs/hardware/mwh366-v9.md`; the `board-profiles` change splits the map by board.
+
 **Status: not yet verified on the AXCR21V.** Every entry comes from Fairland's protocol table for the MWH216 / MWH298 control boards or from community projects on other Fairland models. The first job on real hardware is a read-only probe (see [Verification](#verification-on-the-axcr21v)).
 
 The tables between `GENERATED` markers are rendered from `app/modbus/registers.py` and `app/modbus/faults.py`. Edit the code, then run `make modbus-map`. A unit test fails if this file is stale.

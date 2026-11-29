@@ -8,6 +8,8 @@ context: |
   hardware. Python 3.14, asyncio, ruff, pytest. Read AGENTS.md for the safety rules; they override any change.
   Architecture: docs/architecture.md. Register map and bus rules: docs/modbus-map.md. Roadmap: docs/roadmap.md.
   Verification: `make check`.
+  The reference unit's board is an MWH366-V9 (docs/hardware/mwh366-v9.md), a different protocol family from the
+  MWH216/MWH298 map the project started with.
   The register map is unverified on the AXCR21V; no change may make a pump write reachable until
   docs/modbus-map.md (Verification) is filled in.
 

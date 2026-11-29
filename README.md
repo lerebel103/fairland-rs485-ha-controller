@@ -14,17 +14,14 @@ Fairland control boards are Modbus RTU slaves on the 4-pin header the WiFi modul
 
 ## Supported heat pumps
 
-Fairland builds pool heat pumps that are sold under its own name and under many other brands. This project targets the units that use Fairland's MWH216 or MWH298 control board and its published Modbus protocol.
+Fairland builds pool heat pumps that are sold under its own name and under many other brands. Their control boards fall into at least two Modbus protocol families, and this project treats each family as a board profile.
 
-| Model | Status |
-|---|---|
-| TiLAB TurboSilence AXCR21V | Reference unit. The project is designed for it; verification on the hardware is the first roadmap item |
-| TiLAB TurboSilence AXCR series (AXCR13V to AXCR32V) | Expected to work; same range as the reference unit |
-| Fairland InverX (IXR / IXCR) | Expected to work; community projects use the same register map |
-| Fairland Inverter Plus (IPHCR, e.g. IPHCR45) | Expected to work; a community project runs one through the same kind of gateway |
-| Pool Systems IPS Pro and other rebadged Fairland units | Expected to work where the board is an MWH216 or MWH298 |
+| Board family | Example models | Status |
+|---|---|---|
+| MWH366 / MWH367 / MWH381 | TiLAB TurboSilence AXCR21V (reference unit, MWH366-V9); likely the rest of the AXCR series | Target. Being verified on the reference unit; see [docs/hardware/mwh366-v9.md](docs/hardware/mwh366-v9.md) |
+| MWH216 / MWH298 | Fairland InverX (IXR / IXCR), Inverter Plus (IPHCR), Pool Systems IPS Pro | Map taken from the vendor table and community projects; not tested by this project |
 
-"Expected to work" means the register map matches what other people have published for those models. It has not been tested by this project. If your unit has a WiFi module that pairs with a Fairland, Inverter Life or Smart Life app and a header labelled `B A G +12V`, it is a good candidate. Reports from other models are welcome.
+To find your family, read the model printed on the main control board. Reports from other models are welcome, and a new family is added as a new profile.
 
 ## Hardware
 
