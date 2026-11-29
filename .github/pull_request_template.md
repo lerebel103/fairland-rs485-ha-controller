@@ -4,7 +4,7 @@
 
 ## Spec
 
-- Spec: `specs/NNN-<name>/`
+- OpenSpec change: `openspec/changes/<name>/` (or its `archive/` path)
 - Requirements covered:
 - Tasks completed:
 - Spec changed in this PR: no / yes (what and why)
@@ -13,13 +13,13 @@
 
 - [ ] `make check` green locally
 - [ ] Every acceptance criterion in scope has a test that fails without the change
-- [ ] Docs updated where facts changed (`docs/modbus-map.md`, `docs/design-decisions.md`, `AGENTS.md`)
+- [ ] Docs updated where facts changed (`docs/modbus-map.md`, `docs/boards/`, `docs/design-decisions.md`, `AGENTS.md`)
 
 Not tested or deferred:
 
 ## Heat pump safety
 
-- [ ] No change to the write allowlist, or the change is covered by an approved spec
+- [ ] No change to the write allowlist, or the change is covered by an approved OpenSpec change
 - [ ] No new path can write to the pump while the map is unverified
 - [ ] Reads keep the vendor block shapes and request spacing
 

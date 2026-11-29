@@ -2,7 +2,7 @@
 
 A local bridge between Fairland-built pool heat pumps and Home Assistant. It reads and controls the pump over the RS485 Modbus port on its control board and publishes it to Home Assistant through MQTT discovery. No cloud and no Tuya account.
 
-**Status: scaffold.** The register map, tooling and specs process are in place. The controller itself is not implemented yet; see the [roadmap](specs/README.md).
+**Status: scaffold.** The register map, tooling and spec process are in place. The controller itself is not implemented yet; see the [roadmap](docs/roadmap.md).
 
 ## How it connects
 
@@ -14,29 +14,48 @@ Fairland control boards are Modbus RTU slaves on the 4-pin header the WiFi modul
 
 ## Supported heat pumps
 
-Fairland builds pool heat pumps that are sold under its own name and under many other brands. This project targets the units that use Fairland's MWH216 or MWH298 control board and its published Modbus protocol.
+Fairland builds pool heat pumps that are sold under its own name and under many other brands. Their control boards fall into at least two Modbus protocol families, and this project treats each family as a board profile.
 
-| Model | Status |
-|---|---|
-| TiLAB TurboSilence AXCR21V | Reference unit. The project is designed for it; verification on the hardware is the first roadmap item |
-| TiLAB TurboSilence AXCR series (AXCR13V to AXCR32V) | Expected to work; same range as the reference unit |
-| Fairland InverX (IXR / IXCR) | Expected to work; community projects use the same register map |
-| Fairland Inverter Plus (IPHCR, e.g. IPHCR45) | Expected to work; a community project runs one through the same kind of gateway |
-| Pool Systems IPS Pro and other rebadged Fairland units | Expected to work where the board is an MWH216 or MWH298 |
+| Board family | Example models | Status |
+|---|---|---|
+| MWH366 / MWH367 / MWH381 | TiLAB TurboSilence AXCR21V (reference unit, MWH366-V9); likely the rest of the AXCR series | Target. Being verified on the reference unit; see [docs/hardware/mwh366-v9.md](docs/hardware/mwh366-v9.md) |
+| MWH216 / MWH298 | Fairland InverX (IXR / IXCR), Inverter Plus (IPHCR), Pool Systems IPS Pro | Map taken from the vendor table and community projects; not tested by this project |
 
-"Expected to work" means the register map matches what other people have published for those models. It has not been tested by this project. If your unit has a WiFi module that pairs with a Fairland, Inverter Life or Smart Life app and a header labelled `B A G +12V`, it is a good candidate. Reports from other models are welcome.
+To find your family, read the model printed on the main control board. Reports from other models are welcome, and a new family is added as a new profile.
 
 ## Hardware
 
 - **Heat pump**: one of the models above.
-- **Gateway**: an RS485-to-Ethernet gateway in Modbus TCP to RTU mode, serial 9600 8N1. The reference setup uses a Waveshare RS485 TO ETH.
+- **Gateway**: an RS485 gateway, serial 9600 8N1, either in Modbus TCP to RTU mode or transparent (then pass `--framing rtu` to the probe). The reference setup uses a USR-WIFI232-610 in transparent TCP server mode on port 502.
 - **Wiring**: the header is labelled `B A G +12V`. Connect A and B to the gateway and unplug the stock WiFi module, because the pump allows only one Modbus master.
 
 Opening the unit exposes mains voltage and may affect the warranty.
 
 ## Register map
 
-[docs/modbus-map.md](docs/modbus-map.md) holds the full map, the bus rules and the write policy. It is not yet verified on the reference unit.
+[docs/modbus-map.md](docs/modbus-map.md) holds the transport, the bus rules and the write policy. The registers of each board family are on [docs/boards/mwh366.md](docs/boards/mwh366.md) (the default, incomplete until the vendor table is found) and [docs/boards/mwh298.md](docs/boards/mwh298.md). Neither is verified on the reference unit, so the app writes nothing to the pump.
+
+## Verifying your heat pump
+
+No board map has been checked against a TiLAB AXCR21V yet. A read-only probe reads every block once and prints the raw and decoded values so you can compare them with the pump's display. It never writes to the pump.
+
+Before you run it, unplug the stock WiFi module, stop the controller container and make sure no other client is connected to the gateway. The probe asks you to confirm this (`--yes` skips the prompt).
+
+From a checkout:
+
+```bash
+uv run python -m app.modbus.probe <host> --output probe.json
+```
+
+From the Docker image:
+
+```bash
+docker run --rm -it --network host lerebel103/fairland-rs485-ha-controller .venv/bin/python -m app.modbus.probe <host>
+```
+
+`--framing rtu` sends RTU frames over TCP, for a gateway that passes bytes through instead of converting Modbus TCP (if the probe gets no reply at all, check this first). `--keep-going` reads every block even after repeated failures. `--restore-unit-id` (with `--framing rtu`) accepts a reply whose first byte was lost on the bus, only when the restored frame matches the request and its CRC; such blocks are marked repaired. `--board` selects the board family (`mwh366`, the default, or `mwh298`; `--help` lists them) and with it the read plan, the unit id default and range, and the register names in the report. `--extended` also reads the blocks outside the vendor's allowed first addresses; it exists for `mwh298` only, and its values are reported as unverified. `--output` saves a JSON transcript, which holds no host name. Run with `--help` for the exit statuses.
+
+Record the results in the verification table on your board's page, for example [docs/boards/mwh366.md](docs/boards/mwh366.md#verification-on-the-axcr21v), with the date, and keep the transcript as evidence.
 
 ## Quick start
 
@@ -52,6 +71,7 @@ make up
 
 ```bash
 uv sync --group dev
+make hooks   # once per clone: ruff and no commits on main
 make check
 ```
 
@@ -59,16 +79,16 @@ make check
 
 ## Working with agents
 
-The project is spec-driven and set up for Claude Code. Other agent tools can read `AGENTS.md`.
+The project is spec-driven with [OpenSpec](https://github.com/Fission-AI/OpenSpec) and works with Claude Code, Kiro and GitHub Copilot, which all read `AGENTS.md`.
 
-- [AGENTS.md](AGENTS.md): git policy, heat pump safety rules, architecture. `CLAUDE.md` imports it.
-- [specs/](specs/README.md): the spec process and roadmap.
-- [docs/ways-of-working.md](docs/ways-of-working.md): review loops, roles, severities, definition of done and the GitHub settings to apply.
-- [docs/](docs/): `modbus-map.md`, `domain-conventions.md`, `design-decisions.md`, `dev-workflow.md`.
-- `.claude/skills/`: `spec`, `review-loop`, `open-pr`, `pr-feedback`, `modbus-register`, `live-probe`, `release`.
-- `.claude/agents/`: read-only reviewer subagents `spec-reviewer`, `code-reviewer`, `safety-reviewer`.
+- [AGENTS.md](AGENTS.md): safety rules, git policy, the plan/execute workflow and cost rules. `CLAUDE.md` imports it.
+- `openspec/`: `specs/` is what is built, `changes/` is work in flight, `config.yaml` holds project rules. [docs/roadmap.md](docs/roadmap.md) lists what is planned.
+- [docs/ways-of-working.md](docs/ways-of-working.md): the plan/execute/review lifecycle, roles, severities, definition of done and the GitHub settings to apply.
+- [docs/](docs/): `modbus-map.md`, `boards/`, `domain-conventions.md`, `design-decisions.md`, `architecture.md`, `dev-workflow.md`.
+- `.claude/skills/` and `.kiro/skills/`: the `openspec-*` skills, plus `modbus-register`, `live-probe` and `release` in `.claude/skills/`.
+- `.claude/agents/`: read-only reviewer subagents `code-reviewer` and `safety-reviewer`.
 - `.github/`: PR template, review instructions for GitHub Copilot, and a branch ruleset for `main`.
-- `.claude/settings.json`: shared permissions and a hook that blocks commits and pushes on `main`.
+- `.claude/settings.json`: shared permissions and a hook that blocks commits and pushes on `main`. `.pre-commit-config.yaml` blocks commits on `main` for every tool once `make hooks` has been run.
 - Worktrees live under `.claude/worktrees/` (`make worktree name=<topic>`).
 
 ## License
