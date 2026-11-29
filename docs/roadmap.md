@@ -5,11 +5,14 @@ Planned changes, in order. Each becomes an OpenSpec change (`openspec/changes/<n
 | # | Change name | Purpose | Status |
 |---|---|---|---|
 | 001 | `readonly-probe` | A read-only command-line probe that reads every block through the gateway and prints raw and decoded values, to verify the map on the AXCR21V | done (archived; PR open) |
-| 002 | `modbus-client` | Async client: fixed block reads, request spacing, allowlisted writes with read-back, reconnect and backoff | planned |
-| 003 | `config-and-state` | Config loading and validation, `AppState`, debounced persistence of settings to `config.yaml` | planned |
-| 004 | `poll-loop` | Poll loop, immutable snapshots, command queue | planned |
-| 005 | `mqtt-discovery-sensors` | MQTT client, device and discovery payloads, read-only sensors and fault reporting | planned |
-| 006 | `mqtt-controls` | Power, operating mode, power mode and setpoint control from Home Assistant; climate entity | planned |
-| 007 | `diagnostics` | Diagnostic entities: connection state, error counters, last-poll age, firmware and model, app version | planned |
+| 002 | `board-profiles` | Board families as selectable profiles (registers, read rules, mode values, faults, write allowlist); an MWH366 profile for the reference unit; the probe reads the selected board | planning |
+| 003 | `modbus-client` | Async client: fixed block reads, request spacing, allowlisted writes with read-back, reconnect and backoff | planned |
+| 004 | `config-and-state` | Config loading and validation, `AppState`, debounced persistence of settings to `config.yaml` | planned |
+| 005 | `poll-loop` | Poll loop, immutable snapshots, command queue | planned |
+| 006 | `mqtt-discovery-sensors` | MQTT client, device and discovery payloads, read-only sensors and fault reporting | planned |
+| 007 | `mqtt-controls` | Power, operating mode, power mode and setpoint control from Home Assistant; climate entity | planned |
+| 008 | `diagnostics` | Diagnostic entities: connection state, error counters, last-poll age, firmware and model, app version | planned |
 
 Spec 001 comes first because every later change depends on knowing the map is right for this pump.
+
+`board-profiles` was added on 2026-11-29, when the reference unit's board turned out to be an MWH366-V9 and not an MWH216 / MWH298 (`docs/hardware/mwh366-v9.md`). It comes before the client so that everything after it is built on the right board's rules. Running the existing probe on the pump does not wait for it: its read shapes are legal on the MWH366.
