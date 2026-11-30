@@ -40,20 +40,98 @@ Systematically address code review comments on a pull request, make fixes, verif
      * References file paths and line numbers of the fix
      * Explains how the fix addresses the requirement
      * Notes test coverage
-   - After posting the reply, **mark the comment thread as resolved**:
-     * Query `gh api graphql` to get all review thread IDs (they start with `PRRT_`)
-     * For each thread, run mutation: `gh api graphql -f 'query=mutation { resolveReviewThread(input: {threadId: "PRRT_..."}) { clientMutationId } }'`
-     * Verify all threads are resolved: `gh api graphql -f 'query=...'` and filter by `isResolved == true`
-   - **Do not skip resolving comments** – mark as resolved is mandatory to clear them from the PR review
+   
+   **Automation: Post replies programmatically**
+   ```python
+   import subprocess
+   
+   comments = [
+       {"id": 4734556978, "response": "✅ Fixed in commit abc1234\n..."},
+       # one per comment
+   ]
+   
+   for comment in comments:
+       result = subprocess.run([
+           'gh', 'api',
+           f'repos/lerebel103/fairland-rs485-ha-controller/pulls/8/comments/{comment["id"]}/replies',
+           '-X', 'POST',
+           '-F', 'body=' + comment["response"]
+       ], capture_output=True, text=True)
+       print(f"✓ Posted response to comment {comment['id']}" if result.returncode == 0 else f"✗ Failed")
+   ```
 
-6. **Add a comprehensive PR comment summary (optional but recommended):**
+6. **Mark each review comment thread as resolved (CRITICAL - do not skip):**
+   - Review comment threads have different IDs than individual comment IDs
+   - Thread IDs start with `PRRT_` and must be queried via GraphQL
+   
+   **Query thread IDs:**
+   ```bash
+   gh api graphql -F query=@/tmp/query.graphql
+   ```
+   
+   Where `/tmp/query.graphql` contains:
+   ```graphql
+   query {
+     repository(owner: "lerebel103", name: "fairland-rs485-ha-controller") {
+       pullRequest(number: 8) {
+         reviewThreads(first: 100) {
+           nodes {
+             id
+             isResolved
+             comments(first: 1) {
+               nodes {
+                 body
+               }
+             }
+           }
+         }
+       }
+     }
+   }
+   ```
+   
+   This returns thread IDs like `PRRT_kwDOV7rwFM69VhYe`
+   
+   **Resolve each thread via GraphQL mutation:**
+   ```python
+   import subprocess
+   import json
+   
+   thread_ids = [
+       "PRRT_kwDOV7rwFM69VhYe",
+       "PRRT_kwDOV7rwFM69VhYs",
+       # ... all thread IDs from query
+   ]
+   
+   for thread_id in thread_ids:
+       query = f'mutation {{ resolveReviewThread(input: {{threadId: "{thread_id}"}}) {{ clientMutationId }} }}'
+       result = subprocess.run([
+           'gh', 'api', 'graphql', '-f', f'query={query}'
+       ], capture_output=True, text=True)
+       
+       if result.returncode == 0:
+           data = json.loads(result.stdout)
+           if data['data'] and 'resolveReviewThread' in data['data']:
+               print(f"✓ Resolved thread {thread_id}")
+   ```
+   
+   **Verify all threads are resolved:**
+   ```bash
+   gh api graphql -f query='query { repository(owner: "lerebel103", name: "fairland-rs485-ha-controller") { pullRequest(number: 8) { reviewThreads(first: 100) { nodes { isResolved } } } } }' | jq '.data.repository.pullRequest.reviewThreads.nodes | map(select(.isResolved == true)) | length'
+   ```
+   
+   Should return: 13 (or however many threads exist)
+   
+   **CRITICAL REQUIREMENT:** Do not proceed until ALL threads show `isResolved == true`. Never skip this step.
+
+7. **Add a comprehensive PR comment summary (optional but recommended):**
    - Add a single summary comment listing all issues with status
    - For each: state the issue, the fix made, and the files/methods changed
    - Group by severity (High / Medium / Low)
    - Include verification status (all tests passing, coverage maintained)
    - Mark each as `✅ Fixed in <file>`
 
-7. **Update related artifacts (if needed):**
+8. **Update related artifacts (if needed):**
    - If review comments point to spec/proposal issues, update those
    - Commit and push those changes separately
 
@@ -93,3 +171,39 @@ When the work is complete, include in your response:
 - Indication that the PR is ready for next review phase (safety-reviewer, etc.)
 
 **Example:** "Fixed all 13 review comments: 2 high (shutdown races), 10 medium (state/logging/timing), 1 low (documentation). All 487 tests passing, 96% coverage. Push commits [abc1234] and [def5678]. Added comprehensive PR comment listing each fix."
+
+**Common Mistakes to Avoid:**
+
+1. **Posting replies but not resolving threads** ⚠️ CRITICAL
+   - Replying to a comment does NOT mark it as resolved
+   - Must use GraphQL `resolveReviewThread` mutation for each thread
+   - Review comment IDs (e.g., 4734556978) are different from thread IDs (e.g., PRRT_kwDOV7rwFM69VhYe)
+   - Verify all threads resolved before considering work complete
+
+2. **Using wrong GraphQL parameter**
+   - ✗ Wrong: `-F mutation=@file.graphql` (gh doesn't support this for mutations)
+   - ✓ Correct: `-f query='mutation { resolveReviewThread(...) }'` (use lowercase -f and query key)
+
+3. **Forgetting to get thread IDs from GraphQL query**
+   - ✗ Trying to resolve using review comment ID numbers directly
+   - ✓ Query `reviewThreads` to get the PRRT_ IDs, then resolve those
+
+4. **Not verifying resolution**
+   - ✗ Assuming all threads are resolved after posting replies
+   - ✓ Always run verification query and confirm count matches total comments
+
+5. **Skipping the "do not skip" warning**
+   - The skill explicitly says "mark as resolved is mandatory"
+   - Incomplete work is work in progress - it creates confusion for safety-reviewer
+   - Always complete all steps before marking task done
+
+**Workflow Checklist:**
+- [ ] All code fixes implemented and tested
+- [ ] All 487 tests passing, coverage floor met
+- [ ] `make check` green
+- [ ] Commits pushed to feature branch
+- [ ] Individual replies posted to EVERY review comment
+- [ ] All review thread IDs queried via GraphQL
+- [ ] GraphQL mutation run for EACH thread to resolve it
+- [ ] Verification query confirms isResolved count = total threads
+- [ ] Only THEN mark task complete
