@@ -42,13 +42,23 @@ class BrokerConfig:
 
 
 @dataclass(frozen=True, slots=True)
-class GatewayConfig:
-    """Modbus TCP gateway configuration."""
+class ModbusConfig:
+    """Modbus connection configuration (TCP gateway or serial device)."""
 
-    host: str
-    port: int
+    mode: str  # "tcp" or "serial"
     unit_id: int
     framing: str
+    restore_unit_id: bool = True
+    # TCP gateway fields
+    host: str | None = None
+    port: int | None = None
+    # Serial device fields
+    serial_port: str | None = None
+    baudrate: int = 9600
+    parity: str = "N"
+    bytesize: int = 8
+    stopbits: int = 1
+    timeout: float = 3.0
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,7 +75,7 @@ class Config:
     """Application configuration, frozen and validated at startup."""
 
     broker: BrokerConfig
-    gateway: GatewayConfig
+    modbus: ModbusConfig
     board_profile_key: str
     control: ControlConfig
 
@@ -166,33 +176,117 @@ def load_config(path: str | None = None) -> Config:
 
     broker = BrokerConfig(host=broker_host, port=broker_port, username=broker_username, password=broker_password)
 
-    # Extract gateway section
-    gateway_dict = raw.get("gateway") or {}
-    gateway_host = gateway_dict.get("host")
-    if not gateway_host or not isinstance(gateway_host, str):
-        raise ConfigError("gateway.host: required field, must be a non-empty string")
+    # Extract modbus section (supports both TCP gateway and serial device)
+    modbus_dict = raw.get("modbus") or {}
 
-    gateway_port = gateway_dict.get("port", 4196)
-    if isinstance(gateway_port, str):
+    modbus_mode = modbus_dict.get("mode", "tcp")
+    if not isinstance(modbus_mode, str) or modbus_mode not in ("tcp", "serial"):
+        raise ConfigError(f"modbus.mode: must be 'tcp' or 'serial', got {modbus_mode!r}")
+
+    modbus_unit_id = modbus_dict.get("unit_id", 1)
+    if isinstance(modbus_unit_id, str):
         try:
-            gateway_port = int(gateway_port)
+            modbus_unit_id = int(modbus_unit_id)
         except ValueError as e:
-            raise ConfigError(f"gateway.port: must be an integer, got {gateway_port}") from e
-    _validate_port(gateway_port, "gateway.port")
+            raise ConfigError(f"modbus.unit_id: must be an integer, got {modbus_unit_id}") from e
+    if not isinstance(modbus_unit_id, int) or modbus_unit_id < 1 or modbus_unit_id > 247:
+        raise ConfigError(f"modbus.unit_id: must be an integer in range 1-247, got {modbus_unit_id}")
 
-    gateway_unit_id = gateway_dict.get("unit_id", 1)
-    if isinstance(gateway_unit_id, str):
-        try:
-            gateway_unit_id = int(gateway_unit_id)
-        except ValueError as e:
-            raise ConfigError(f"gateway.unit_id: must be an integer, got {gateway_unit_id}") from e
-    if not isinstance(gateway_unit_id, int) or gateway_unit_id < 1 or gateway_unit_id > 247:
-        raise ConfigError(f"gateway.unit_id: must be an integer in range 1-247, got {gateway_unit_id}")
+    modbus_framing = modbus_dict.get("framing", Framing.AUTO)
+    _validate_framing(modbus_framing, "modbus.framing")
 
-    gateway_framing = gateway_dict.get("framing", Framing.AUTO)
-    _validate_framing(gateway_framing, "gateway.framing")
+    modbus_restore_unit_id = modbus_dict.get("restore_unit_id", True)
+    if not isinstance(modbus_restore_unit_id, bool):
+        raise ConfigError(f"modbus.restore_unit_id: must be a boolean, got {modbus_restore_unit_id}")
 
-    gateway = GatewayConfig(host=gateway_host, port=gateway_port, unit_id=gateway_unit_id, framing=gateway_framing)
+    # TCP-specific fields
+    modbus_host = None
+    modbus_port = None
+    if modbus_mode == "tcp":
+        modbus_host = modbus_dict.get("host")
+        if not modbus_host or not isinstance(modbus_host, str):
+            raise ConfigError("modbus.host: required when mode is 'tcp', must be a non-empty string")
+
+        modbus_port = modbus_dict.get("port", 502)
+        if isinstance(modbus_port, str):
+            try:
+                modbus_port = int(modbus_port)
+            except ValueError as e:
+                raise ConfigError(f"modbus.port: must be an integer, got {modbus_port}") from e
+        _validate_port(modbus_port, "modbus.port")
+
+    # Serial-specific fields
+    modbus_serial_port = None
+    modbus_baudrate = 9600
+    modbus_parity = "N"
+    modbus_bytesize = 8
+    modbus_stopbits = 1
+    modbus_timeout = 3.0
+
+    if modbus_mode == "serial":
+        modbus_serial_port = modbus_dict.get("serial_port")
+        if not modbus_serial_port or not isinstance(modbus_serial_port, str):
+            raise ConfigError("modbus.serial_port: required when mode is 'serial', must be a non-empty string")
+
+        # Check that serial device is accessible
+        serial_path = Path(modbus_serial_port)
+        if not serial_path.exists():
+            raise ConfigError(f"modbus.serial_port: device does not exist: {modbus_serial_port}")
+
+        modbus_baudrate = modbus_dict.get("baudrate", 9600)
+        if isinstance(modbus_baudrate, str):
+            try:
+                modbus_baudrate = int(modbus_baudrate)
+            except ValueError as e:
+                raise ConfigError(f"modbus.baudrate: must be an integer, got {modbus_baudrate}") from e
+        if modbus_baudrate not in (300, 600, 1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200):
+            raise ConfigError(f"modbus.baudrate: unsupported baud rate {modbus_baudrate}")
+
+        modbus_parity = modbus_dict.get("parity", "N")
+        if modbus_parity not in ("N", "E", "O"):
+            raise ConfigError(f"modbus.parity: must be 'N', 'E', or 'O', got {modbus_parity!r}")
+
+        modbus_bytesize = modbus_dict.get("bytesize", 8)
+        if isinstance(modbus_bytesize, str):
+            try:
+                modbus_bytesize = int(modbus_bytesize)
+            except ValueError as e:
+                raise ConfigError(f"modbus.bytesize: must be an integer, got {modbus_bytesize}") from e
+        if modbus_bytesize not in (7, 8):
+            raise ConfigError(f"modbus.bytesize: must be 7 or 8, got {modbus_bytesize}")
+
+        modbus_stopbits = modbus_dict.get("stopbits", 1)
+        if isinstance(modbus_stopbits, str):
+            try:
+                modbus_stopbits = int(modbus_stopbits)
+            except ValueError as e:
+                raise ConfigError(f"modbus.stopbits: must be an integer, got {modbus_stopbits}") from e
+        if modbus_stopbits not in (1, 2):
+            raise ConfigError(f"modbus.stopbits: must be 1 or 2, got {modbus_stopbits}")
+
+        modbus_timeout = modbus_dict.get("timeout", 3.0)
+        if isinstance(modbus_timeout, str):
+            try:
+                modbus_timeout = float(modbus_timeout)
+            except ValueError as e:
+                raise ConfigError(f"modbus.timeout: must be a number, got {modbus_timeout}") from e
+        if modbus_timeout <= 0:
+            raise ConfigError(f"modbus.timeout: must be positive, got {modbus_timeout}")
+
+    modbus = ModbusConfig(
+        mode=modbus_mode,
+        unit_id=modbus_unit_id,
+        framing=modbus_framing,
+        restore_unit_id=modbus_restore_unit_id,
+        host=modbus_host,
+        port=modbus_port,
+        serial_port=modbus_serial_port,
+        baudrate=modbus_baudrate,
+        parity=modbus_parity,
+        bytesize=modbus_bytesize,
+        stopbits=modbus_stopbits,
+        timeout=modbus_timeout,
+    )
 
     # Extract board section
     board_dict = raw.get("board") or {}
@@ -248,7 +342,7 @@ def load_config(path: str | None = None) -> Config:
         poll_interval_s=poll_interval_s, heating_target_c=heating_target_c, cooling_target_c=cooling_target_c
     )
 
-    return Config(broker=broker, gateway=gateway, board_profile_key=board_profile_key, control=control)
+    return Config(broker=broker, modbus=modbus, board_profile_key=board_profile_key, control=control)
 
 
 def merge_config_update(old: Config, update_dict: dict[str, Any]) -> Config:
@@ -285,11 +379,12 @@ def merge_config_update(old: Config, update_dict: dict[str, Any]) -> Config:
             "host": old.broker.host,
             "port": old.broker.port,
         },
-        "gateway": {
-            "host": old.gateway.host,
-            "port": old.gateway.port,
-            "unit_id": old.gateway.unit_id,
-            "framing": old.gateway.framing,
+        "modbus": {
+            "mode": old.modbus.mode,
+            "host": old.modbus.host,
+            "port": old.modbus.port,
+            "unit_id": old.modbus.unit_id,
+            "framing": old.modbus.framing,
         },
         "board": {
             "profile": old.board_profile_key,

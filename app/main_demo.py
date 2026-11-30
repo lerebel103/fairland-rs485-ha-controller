@@ -13,18 +13,19 @@ See docs/roadmap.md for the next iteration.
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import logging
 import signal
 import sys
+from datetime import UTC, datetime
 from pathlib import Path
 
 from app.config import load_config
+from app.control import PollLoop
 from app.modbus.boards import get_profile
 from app.modbus.client import ModbusClient
+from app.modbus.readonly_link import Framing
 from app.state import AppState, ConnectionState, ControlSettings
-from app.control import PollLoop
-from datetime import datetime, timezone
-
 
 # Configure logging
 logging.basicConfig(
@@ -68,13 +69,52 @@ async def main(config_path: str = "config.yaml") -> None:
 
     # Create Modbus client
     try:
-        client = ModbusClient(
-            board_profile,
-            host=config.gateway.host,
-            port=config.gateway.port,
-            unit_id=config.gateway.unit_id,
-            timeout=3,
-        )
+        config_modbus = config.modbus
+
+        if config_modbus.mode == "tcp":
+            # TCP gateway mode
+            # Map config framing to readonly_link Framing enum
+            # Config accepts "RTU_OVER_TCP", "TCP", "auto"
+            # readonly_link Framing enum has "tcp" and "rtu"
+            config_framing = config_modbus.framing.upper()
+            if config_framing == "RTU_OVER_TCP" or config_framing == "RTU":
+                framing = Framing.RTU
+            elif config_framing == "TCP":
+                framing = Framing.TCP
+            elif config_framing == "AUTO":
+                # For auto, default to TCP (Modbus TCP mode), which works with standard gateways
+                framing = Framing.TCP
+            else:
+                raise ValueError(f"Unknown framing: {config_modbus.framing}")
+
+            logger.info(f"Connecting to Modbus TCP gateway at {config_modbus.host}:{config_modbus.port}")
+            client = ModbusClient(
+                board_profile,
+                host=config_modbus.host,
+                port=config_modbus.port,
+                unit_id=config_modbus.unit_id,
+                framing=framing,
+                restore_unit_id=config_modbus.restore_unit_id,
+                timeout=config_modbus.timeout,
+            )
+        elif config_modbus.mode == "serial":
+            # Serial RTU mode (direct USB device)
+            logger.info(f"Connecting to Modbus RTU device at {config_modbus.serial_port}")
+            client = ModbusClient(
+                board_profile,
+                serial_port=config_modbus.serial_port,
+                baudrate=config_modbus.baudrate,
+                parity=config_modbus.parity,
+                bytesize=config_modbus.bytesize,
+                stopbits=config_modbus.stopbits,
+                unit_id=config_modbus.unit_id,
+                framing=Framing.RTU,  # Always RTU for serial
+                restore_unit_id=config_modbus.restore_unit_id,
+                timeout=config_modbus.timeout,
+            )
+        else:
+            raise ValueError(f"Unknown modbus mode: {config_modbus.mode}")
+
     except Exception as e:
         logger.error(f"Error: Failed to create Modbus client - {e}")
         sys.exit(1)
@@ -89,7 +129,7 @@ async def main(config_path: str = "config.yaml") -> None:
         ),
         connection_state=ConnectionState.DISCONNECTED,
         last_write=None,
-        updated_at=datetime.now(timezone.utc),
+        updated_at=datetime.now(UTC),
     )
 
     # Create poll loop
@@ -115,9 +155,7 @@ async def main(config_path: str = "config.yaml") -> None:
 
             # Detect connection state changes
             if app_state.connection_state != prev_connection_state:
-                logger.info(
-                    f"Connection: {prev_connection_state.name} → {app_state.connection_state.name}"
-                )
+                logger.info(f"Connection: {prev_connection_state.name} → {app_state.connection_state.name}")
                 prev_connection_state = app_state.connection_state
 
             # Every poll interval, log status (even if poll failed)
@@ -127,14 +165,8 @@ async def main(config_path: str = "config.yaml") -> None:
                     snapshot = app_state.poll_snapshot
 
                     # Log poll cycle header
-                    block_count = sum(
-                        1
-                        for block in snapshot.blocks
-                        if block.outcome.name == "OK"
-                    )
-                    logger.info(
-                        f"[POLL] Board state: {block_count} block(s) (complete: {snapshot.complete})"
-                    )
+                    block_count = sum(1 for block in snapshot.blocks if block.outcome.name == "OK")
+                    logger.info(f"[POLL] Board state: {block_count} block(s) (complete: {snapshot.complete})")
 
                     # Log each register value
                     # TO BE REMOVED once Home Assistant integration is implemented
@@ -144,10 +176,7 @@ async def main(config_path: str = "config.yaml") -> None:
                         decoded_value = str(value)
 
                         # Decode boolean values
-                        if isinstance(value, bool):
-                            decoded_value = "ON" if value else "OFF"
-                        # Decode known registers (mwh366 specific)
-                        elif key == "power":
+                        if isinstance(value, bool) or key == "power":
                             decoded_value = "ON" if value else "OFF"
                         elif key == "operating_mode" and isinstance(value, int):
                             modes = {
@@ -182,8 +211,7 @@ async def main(config_path: str = "config.yaml") -> None:
                     # Log error counts
                     if app_state.poll_error_count > 0 or app_state.write_error_count > 0:
                         logger.info(
-                            f"Poll errors: {app_state.poll_error_count}, "
-                            f"Write errors: {app_state.write_error_count}"
+                            f"Poll errors: {app_state.poll_error_count}, Write errors: {app_state.write_error_count}"
                         )
                 else:
                     # No poll snapshot yet - log status
@@ -218,15 +246,11 @@ async def main(config_path: str = "config.yaml") -> None:
             loop_task.cancel()
             logger_task.cancel()
 
-            try:
+            with contextlib.suppress(TimeoutError, asyncio.CancelledError):
                 await asyncio.wait_for(loop_task, timeout=2)
-            except (asyncio.TimeoutError, asyncio.CancelledError):
-                pass
 
-            try:
+            with contextlib.suppress(TimeoutError, asyncio.CancelledError):
                 await asyncio.wait_for(logger_task, timeout=1)
-            except (asyncio.TimeoutError, asyncio.CancelledError):
-                pass
 
             logger.info(
                 f"Poll loop stopped. Final errors: {app_state.poll_error_count} polls, "

@@ -1,3 +1,4 @@
+schema: spec-driven
 artifacts:
   - proposal.md
   - design.md

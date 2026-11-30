@@ -23,7 +23,7 @@ rules:
     - Cover failure cases (gateway unreachable, timeout, short or malformed reply, Modbus exception, MQTT disconnect, invalid command).
     - Every scenario must be provable by an automated test with no hardware and no network.
   design:
-    - Be execution-ready: exact file paths to create or modify, function signatures and types, schemas, error handling.
+    - "Be execution-ready: exact file paths to create or modify, function signatures and types, schemas, error handling."
     - List the only files the implementer needs to read, so that apply needs no exploration.
     - Must not contradict AGENTS.md or docs/design-decisions.md; if it must, say so and stop for the maintainer.
   tasks:

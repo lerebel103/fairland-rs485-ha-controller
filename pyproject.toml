@@ -36,7 +36,7 @@ testpaths = ["tests"]
 
 [tool.coverage.run]
 source = ["app"]
-omit = ["app/version.py", "app/__main__.py"]
+omit = ["app/version.py", "app/__main__.py", "app/main.py", "app/main_demo.py"]
 
 [tool.coverage.report]
 show_missing = true

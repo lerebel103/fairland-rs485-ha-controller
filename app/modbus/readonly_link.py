@@ -16,7 +16,7 @@ from enum import StrEnum
 from typing import Any, Protocol
 
 from pymodbus import FramerType
-from pymodbus.client import AsyncModbusTcpClient
+from pymodbus.client import AsyncModbusSerialClient, AsyncModbusTcpClient
 from pymodbus.exceptions import ConnectionException, ModbusException
 
 from app.modbus.model import BIT_TABLES, Table
@@ -115,6 +115,49 @@ async def open_client(
     if not connected:
         client.close()
         raise ConnectionError(f"could not connect to {host}:{port}")
+    return client
+
+
+async def open_serial_client(
+    port: str,
+    baudrate: int = 9600,
+    parity: str = "N",
+    bytesize: int = 8,
+    stopbits: int = 1,
+    timeout: float = 3.0,
+    restore_unit_id: bool = False,
+    trace_packet: Callable[[bool, bytes], bytes] | None = None,
+) -> ReadClient:
+    """Connect to a serial RTU device with pymodbus' automatic retries and reconnection switched off.
+
+    RTU frames have no transaction ids; replies are matched by order, which
+    is safe because the link sends one request at a time.
+    """
+    extra = {"trace_packet": trace_packet} if trace_packet is not None else {}
+    client = AsyncModbusSerialClient(
+        port=port,
+        framer=FramerType.RTU,
+        baudrate=baudrate,
+        parity=parity,
+        bytesize=bytesize,
+        stopbits=stopbits,
+        timeout=timeout,
+        retries=0,
+        reconnect_delay=0,
+        **extra,
+    )
+    _never_close_on_timeouts(client)
+    try:
+        connected = await asyncio.wait_for(client.connect(), timeout)
+    except (TimeoutError, OSError, ModbusException) as exc:
+        client.close()
+        raise ConnectionError(f"could not connect to serial port {port}") from exc
+    except BaseException:
+        client.close()
+        raise
+    if not connected:
+        client.close()
+        raise ConnectionError(f"could not connect to serial port {port}")
     return client
 
 
