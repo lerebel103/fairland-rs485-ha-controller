@@ -1,0 +1,634 @@
+"""ModbusClient (spec modbus-client, C1 to C5). No test opens a socket or really sleeps."""
+
+import asyncio
+from dataclasses import replace
+from datetime import UTC, datetime
+
+import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
+
+from app.modbus.boards import mwh298, mwh366
+from app.modbus.client import BACKOFF_MAX_S, ModbusClient, PollSnapshot, WriteStatus
+from app.modbus.model import BlockDef, Table, Verification
+from app.modbus.readonly_link import QUIET_AFTER_FAILURE_S, FailReason, Framing, Outcome
+from tests.unit.fakes import FakeClock, FakeWritableClient, ack, bits, error, lost, no_reply, registers
+
+C, D, H, I = Table.COIL, Table.DISCRETE_INPUT, Table.HOLDING, Table.INPUT  # noqa: E741
+M366, M298 = mwh366.PROFILE, mwh298.PROFILE
+V366 = replace(M366, verification=Verification.VERIFIED)
+V298 = replace(M298, verification=Verification.VERIFIED)
+GAP = 0.06
+NOW = datetime(2026, 11, 29, 12, 0, tzinfo=UTC)
+
+
+def reply_for(block: BlockDef):
+    if block.table in (C, D):
+        return bits([i % 2 == 0 for i in range(block.count)])
+    return registers([block.start + i for i in range(block.count)])
+
+
+def full_poll_script(profile=M366):
+    return [reply_for(b) for b in profile.poll_blocks]
+
+
+class Rig:
+    """A client wired to fake sockets; every connect hands out the next fake (or raises)."""
+
+    def __init__(self, profile=M366, *clients_or_errors, clock=None, framing=Framing.TCP, **kw):
+        self.clock = clock or FakeClock()
+        self.connects = 0
+        self.connect_times: list[float] = []
+        self._queue = list(clients_or_errors) or [FakeWritableClient(self.clock)]
+        self.first = self._queue[0]
+        self.client = ModbusClient(
+            profile,
+            connector=self._connect,
+            framing=framing,
+            sleep=self.clock.sleep,
+            monotonic=self.clock.monotonic,
+            now=lambda: NOW,
+            **kw,
+        )
+
+    async def _connect(self):
+        self.connects += 1
+        self.connect_times.append(self.clock.now)
+        item = self._queue.pop(0) if len(self._queue) > 1 else self._queue[0]
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+
+# ---- construction (C5) ----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(("profile", "unit_id"), [(M366, 0), (M366, 17), (M298, 248)])
+def test_unit_id_outside_the_profile_range_is_rejected(profile, unit_id):
+    """C5.2"""
+    with pytest.raises(ValueError, match="unit id"):
+        ModbusClient(profile, unit_id=unit_id)
+
+
+async def test_default_unit_id_is_the_profiles():
+    clock = FakeClock()
+    client = FakeWritableClient(clock, [registers([1, 2, 3])])
+    rig = Rig(M366, client, clock=clock)
+    await rig.client.read_block(BlockDef(H, 0, 3))
+    assert client.calls[0].device_id == 1
+
+
+async def test_configured_unit_id_is_used():
+    clock = FakeClock()
+    client = FakeWritableClient(clock, [registers([1, 2, 3])])
+    rig = Rig(M366, client, unit_id=5, clock=clock)
+    await rig.client.read_block(BlockDef(H, 0, 3))
+    assert client.calls[0].device_id == 5
+
+
+async def test_default_connector_opens_the_gateway_with_the_framing(monkeypatch):
+    """C5.1: RTU framing is requested from the shared connection helper."""
+    seen = []
+
+    async def fake_open(host, port, timeout, framing):
+        seen.append((host, port, timeout, framing))
+        return FakeWritableClient(FakeClock(), [registers([1, 2, 3])])
+
+    monkeypatch.setattr("app.modbus.client.open_client", fake_open)
+    client = ModbusClient(M366, host="gw", port=8899, framing=Framing.RTU, timeout=2.0)
+    await client.read_block(BlockDef(H, 0, 3))
+    assert seen == [("gw", 8899, 2.0, Framing.RTU)]
+
+
+# ---- spacing and read rules (C1) ------------------------------------------------------------
+
+
+async def test_second_read_waits_the_board_gap():
+    """C1.1"""
+    clock = FakeClock()
+    client = FakeWritableClient(clock, [registers([1, 2, 3]), registers([4, 5, 6])])
+    rig = Rig(M366, client, clock=clock)
+    await rig.client.read_block(BlockDef(H, 0, 3))
+    await rig.client.read_block(BlockDef(H, 3, 3))
+    assert client.calls[1].time - client.ends[0] == pytest.approx(GAP)
+
+
+async def test_a_read_and_a_write_sent_together_are_spaced_the_same():
+    """C1.2"""
+    clock = FakeClock()
+    client = FakeWritableClient(clock, [registers([1, 2, 3]), ack(), registers([1, 1, 3])])
+    rig = Rig(V366, client, clock=clock)
+    results = await asyncio.gather(rig.client.read_block(BlockDef(H, 0, 3)), rig.client.write("power_mode", 1))
+    assert results[0].outcome is Outcome.OK
+    assert results[1].status is WriteStatus.CONFIRMED
+    assert [c.method for c in client.calls] == ["read_holding_registers", "write_register", "read_holding_registers"]
+    for before, after in zip(client.ends, [c.time for c in client.calls[1:]], strict=False):
+        assert after - before >= GAP - 1e-9
+
+
+@pytest.mark.parametrize(
+    "block", [BlockDef(H, 0, 9), BlockDef(D, 1, 48), BlockDef(H, 0, 0), BlockDef(H, 12, 3), BlockDef(H, 200, 3)]
+)
+async def test_a_read_the_rules_forbid_is_refused_before_sending(block):
+    """C1.3 (mwh366)"""
+    clock = FakeClock()
+    client = FakeWritableClient(clock)
+    rig = Rig(M366, client, clock=clock)
+    with pytest.raises(ValueError, match="poll plan"):
+        await rig.client.read_block(block)
+    assert client.calls == [] and rig.connects == 0
+
+
+@pytest.mark.parametrize("block", [BlockDef(H, 24, 3), BlockDef(H, 0, 2), BlockDef(I, 15, 3)])
+async def test_a_read_the_fixed_shapes_forbid_is_refused_before_sending(block):
+    """C1.3 (mwh298)"""
+    clock = FakeClock()
+    client = FakeWritableClient(clock)
+    rig = Rig(M298, client, clock=clock)
+    with pytest.raises(ValueError, match="poll plan"):
+        await rig.client.read_block(block)
+    assert client.calls == [] and rig.connects == 0
+
+
+# ---- poll (C2) -------------------------------------------------------------------------------
+
+
+def make_rig(profile=M366, script=None, **kw):
+    clock = FakeClock()
+    client = FakeWritableClient(clock, script if script is not None else full_poll_script(profile))
+    rig = Rig(profile, client, clock=clock, **kw)
+    rig.fake = client
+    return rig
+
+
+async def test_a_full_poll_holds_every_covered_register():
+    """C2.1"""
+    rig = make_rig()
+    snap = await rig.client.poll()
+    assert snap.complete and snap.taken_at == NOW
+    assert [(r.spec.table, r.spec.start, r.spec.count) for r in snap.blocks] == [
+        (b.table, b.start, b.count) for b in M366.poll_blocks
+    ]
+    expected = {r.key for r in M366.registers if r.poll}
+    assert set(snap.values) == expected
+    assert snap.values["power"] is True and snap.values["inlet_temp"] == 3
+    assert snap.values["power_mode"] == 1  # holding 1, from the block at 0: values 0, 1, 2
+    assert rig.connects == 1
+
+
+async def test_snapshot_values_are_immutable():
+    snap = await make_rig().client.poll()
+    with pytest.raises(TypeError):
+        snap.values["power"] = False  # type: ignore[index]
+    with pytest.raises(AttributeError):
+        snap.complete = False  # type: ignore[misc]
+    assert isinstance(snap, PollSnapshot)
+
+
+async def test_a_failed_block_is_absent_and_the_rest_is_still_read():
+    """C2.2 and C2.3"""
+    script = full_poll_script()
+    script[3] = no_reply()  # holding 0
+    script[4] = error(2)  # holding 3 refused
+    rig = make_rig(script=script)
+    snap = await rig.client.poll()
+    assert not snap.complete
+    assert snap.blocks[3].outcome is Outcome.FAILED and snap.blocks[3].reason is FailReason.NO_REPLY
+    assert snap.blocks[4].outcome is Outcome.REFUSED and snap.blocks[4].exception_code == 2
+    assert not {"operating_mode", "power_mode", "target_temp_auto", "target_temp_heating", "pump_mode"} & set(
+        snap.values
+    )
+    assert "pump_time" in snap.values  # holding 6, a later block
+    assert len(rig.fake.calls) == len(M366.poll_blocks)
+    assert rig.clock.sleeps.count(QUIET_AFTER_FAILURE_S) == 1  # only the failed block, not the refused one
+
+
+async def test_no_value_is_carried_over_from_an_earlier_poll():
+    """C2.2"""
+    script = full_poll_script() + full_poll_script()
+    script[len(M366.poll_blocks) + 3] = no_reply()
+    rig = make_rig(script=script)
+    first = await rig.client.poll()
+    second = await rig.client.poll()
+    assert "operating_mode" in first.values and "operating_mode" not in second.values
+
+
+async def test_quiet_period_follows_a_failed_block_before_the_next_request():
+    """C2.3"""
+    script = full_poll_script()
+    script[0] = no_reply()
+    rig = make_rig(script=script)
+    await rig.client.poll()
+    assert rig.fake.calls[1].time - rig.fake.ends[0] >= QUIET_AFTER_FAILURE_S
+
+
+async def test_connection_lost_mid_poll_reports_the_rest_without_sending():
+    """C2.4"""
+    script = full_poll_script()[:5] + [lost()]
+    rig = make_rig(script=script)
+    snap = await rig.client.poll()
+    assert len(rig.fake.calls) == 6
+    tail = snap.blocks[5:]
+    assert all(r.outcome is Outcome.FAILED and r.reason is FailReason.CONNECTION_LOST for r in tail)
+    assert len(snap.blocks) == len(M366.poll_blocks) and not snap.complete
+    assert rig.fake.closed == 1 and not rig.client.connected
+
+
+async def test_raw_socket_error_is_a_lost_connection():
+    class Boom(FakeWritableClient):
+        async def read_coils(self, address, *, count, device_id):
+            raise ConnectionResetError
+
+    rig = make_rig()
+    rig.client._client = Boom(rig.clock)
+    result = await rig.client.read_block(BlockDef(C, 0, 48))
+    assert result.reason is FailReason.CONNECTION_LOST and not rig.client.connected
+
+
+async def test_after_a_timeout_on_rtu_later_ok_blocks_are_unconfirmed_and_excluded():
+    """Design decision 9"""
+    script = full_poll_script()
+    script[3] = no_reply()
+    rig = make_rig(script=script, framing=Framing.RTU)
+    snap = await rig.client.poll()
+    assert not snap.complete
+    assert all(r.unconfirmed for r in snap.blocks[4:])
+    assert all(not r.unconfirmed for r in snap.blocks[:3])
+    assert set(snap.values) <= {r.key for r in M366.registers if r.table in (C, D)}
+    assert "power" in snap.values  # the blocks before the timeout stay
+
+
+async def test_the_next_poll_reopens_an_rtu_stream_that_timed_out():
+    clock = FakeClock()
+    script1 = full_poll_script()
+    script1[3] = no_reply()
+    first = FakeWritableClient(clock, script1)
+    second = FakeWritableClient(clock, full_poll_script())
+    rig = Rig(M366, first, second, clock=clock, framing=Framing.RTU)
+    await rig.client.poll()
+    snap = await rig.client.poll()
+    assert first.closed == 1 and rig.connects == 2
+    assert snap.complete and not any(r.unconfirmed for r in snap.blocks)
+
+
+async def test_on_tcp_a_timeout_does_not_taint_later_blocks():
+    script = full_poll_script()
+    script[3] = no_reply()
+    snap = await make_rig(script=script).client.poll()
+    assert not any(r.unconfirmed for r in snap.blocks)
+
+
+_ACTIONS = st.sampled_from(["ok", "ok", "refused", "no_reply", "gateway"])
+
+
+@settings(max_examples=60, deadline=None)
+@given(st.lists(_ACTIONS, min_size=len(M366.poll_blocks), max_size=len(M366.poll_blocks)))
+def test_snapshot_holds_exactly_the_registers_of_ok_blocks_and_requests_keep_the_gap(kinds):
+    async def run():
+        script = [
+            reply_for(b) if k == "ok" else error(2 if k == "refused" else 0x0B) if k != "no_reply" else no_reply()
+            for b, k in zip(M366.poll_blocks, kinds, strict=True)
+        ]
+        rig = make_rig(script=script)
+        snap = await rig.client.poll()
+        expected = {
+            r.key
+            for r in M366.registers
+            for b, k in zip(M366.poll_blocks, kinds, strict=True)
+            if k == "ok" and b.table is r.table and b.start <= r.address < b.start + b.count
+        }
+        assert set(snap.values) == expected
+        assert snap.complete == all(k == "ok" for k in kinds)
+        for end, call in zip(rig.fake.ends, rig.fake.calls[1:], strict=False):
+            assert call.time - end >= GAP - 1e-9
+
+    asyncio.run(run())
+
+
+# ---- reconnect and backoff (C3) --------------------------------------------------------------
+
+
+def down(n):
+    return [ConnectionError("down")] * n
+
+
+async def test_waits_between_failed_attempts_are_1_2_4_seconds():
+    """C3.1"""
+    clock = FakeClock()
+    rig = Rig(M366, *down(1), clock=clock)
+    spacing = []
+    for _ in range(4):
+        before = clock.now
+        await rig.client.read_block(BlockDef(H, 0, 3))
+        # the attempt happens as soon as the wait has elapsed
+        spacing.append(rig.client._next_attempt_at - before)
+        clock.now = rig.client._next_attempt_at
+    assert spacing == [1, 2, 4, 8]
+    assert rig.connect_times == [1000.0, 1001.0, 1003.0, 1007.0]
+
+
+async def test_the_backoff_resets_only_once_a_request_is_answered_on_the_new_connection():
+    """C3.2"""
+    clock = FakeClock()
+    good = FakeWritableClient(clock, [registers([1, 2, 3]), lost()])
+    rig = Rig(M366, ConnectionError("a"), ConnectionError("b"), good, ConnectionError("c"), clock=clock)
+    await rig.client.read_block(BlockDef(H, 0, 3))  # fails, wait 1
+    clock.now += 1
+    await rig.client.read_block(BlockDef(H, 0, 3))  # fails, wait 2
+    clock.now += 2
+    assert (await rig.client.read_block(BlockDef(H, 0, 3))).outcome is Outcome.OK  # connects, answered: reset
+    assert (await rig.client.read_block(BlockDef(H, 0, 3))).reason is FailReason.CONNECTION_LOST
+    clock.now += 1
+    await rig.client.read_block(BlockDef(H, 0, 3))  # the next connect fails: back at 1 s, not 4
+    assert rig.client._next_attempt_at - clock.now == pytest.approx(1.0)
+
+
+async def test_a_connection_lost_before_any_request_is_answered_keeps_the_backoff_growing():
+    """C3.2: connecting alone proves nothing."""
+    clock = FakeClock()
+    fakes = [FakeWritableClient(clock, [lost()]) for _ in range(3)]
+    rig = Rig(M366, *fakes, clock=clock)
+    waits = []
+    for _ in range(3):
+        before = clock.now
+        await rig.client.read_block(BlockDef(H, 0, 3))
+        waits.append(rig.client._next_attempt_at - before)
+        clock.now = rig.client._next_attempt_at
+    assert waits == [1, 2, 4]
+
+
+@pytest.mark.parametrize("error", [RuntimeError("boom"), TimeoutError(), OSError("no route")])
+async def test_any_connector_error_records_the_backoff(error):
+    """C3.5"""
+    clock = FakeClock()
+    rig = Rig(M366, error, clock=clock)
+    result = await rig.client.read_block(BlockDef(H, 0, 3))
+    assert result.reason is FailReason.CONNECTION_LOST
+    assert rig.client._next_attempt_at - clock.now == pytest.approx(1.0)
+    assert rig.client._backoff_s == 2.0
+
+
+async def test_a_lost_connection_is_followed_by_the_quiet_period_before_any_reconnect():
+    """C3.4: the pause the probe applies after a failure also precedes a reconnect."""
+    clock = FakeClock()
+    first = FakeWritableClient(clock, [registers([1, 2, 3]), lost()])
+    second = FakeWritableClient(clock, [registers([1, 2, 3])])
+    rig = Rig(M366, first, second, clock=clock)
+    await rig.client.read_block(BlockDef(H, 0, 3))
+    assert (await rig.client.read_block(BlockDef(H, 0, 3))).reason is FailReason.CONNECTION_LOST
+    assert (await rig.client.read_block(BlockDef(H, 0, 3))).reason is FailReason.CONNECTION_LOST
+    assert rig.connects == 1  # too early: no attempt
+    clock.now += QUIET_AFTER_FAILURE_S
+    assert (await rig.client.read_block(BlockDef(H, 0, 3))).outcome is Outcome.OK
+    assert rig.connects == 2
+
+
+async def test_the_wait_is_capped_at_60_seconds():
+    """C3.3"""
+    clock = FakeClock()
+    rig = Rig(M366, ConnectionError("x"), clock=clock)
+    waits = []
+    for _ in range(9):
+        before = clock.now
+        await rig.client.read_block(BlockDef(H, 0, 3))
+        waits.append(rig.client._next_attempt_at - before)
+        clock.now = rig.client._next_attempt_at
+    assert waits == [1, 2, 4, 8, 16, 32, 60, 60, 60] and max(waits) == BACKOFF_MAX_S
+
+
+async def test_while_the_wait_runs_poll_and_write_return_connection_lost_without_waiting():
+    """C3.6"""
+    clock = FakeClock()
+    rig = Rig(V366, ConnectionError("down"), clock=clock)
+    await rig.client.read_block(BlockDef(H, 0, 3))
+    assert rig.connects == 1
+    clock.sleeps.clear()
+    snap = await rig.client.poll()
+    write = await rig.client.write("power", True)
+    assert rig.connects == 1 and clock.sleeps == []  # no attempt, no waiting
+    assert len(snap.blocks) == len(M366.poll_blocks) and not snap.values and not snap.complete
+    assert all(r.reason is FailReason.CONNECTION_LOST for r in snap.blocks)
+    assert write.status is WriteStatus.FAILED and write.reason == FailReason.CONNECTION_LOST
+
+
+async def test_poll_reconnects_once_the_wait_has_elapsed():
+    """C3.6"""
+    clock = FakeClock()
+    good = FakeWritableClient(clock, full_poll_script())
+    rig = Rig(M366, ConnectionError("down"), good, clock=clock)
+    assert not (await rig.client.poll()).complete
+    clock.now += 1
+    snap = await rig.client.poll()
+    assert snap.complete and rig.connects == 2 and rig.client.connected
+
+
+async def test_a_lost_connection_is_reconnected_on_the_next_poll():
+    clock = FakeClock()
+    first = FakeWritableClient(clock, [lost()])
+    second = FakeWritableClient(clock, full_poll_script())
+    rig = Rig(M366, first, second, clock=clock)
+    await rig.client.poll()
+    clock.now += 1  # the wait after a loss
+    snap = await rig.client.poll()
+    assert snap.complete and rig.connects == 2 and first.closed == 1
+
+
+async def test_timeouts_never_drop_a_connection_that_is_still_open():
+    """C3.7: the client closes nothing itself on timeouts; open_client switches pymodbus' counter off."""
+    script = [no_reply()] * len(M366.poll_blocks) * 3
+    rig = make_rig(script=script)
+    for _ in range(3):
+        await rig.client.poll()
+    assert rig.fake.closed == 0 and rig.client.connected and rig.connects == 1
+
+
+def test_close_closes_the_socket():
+    rig = make_rig()
+    rig.client._client = rig.fake
+    rig.client.close()
+    assert rig.fake.closed == 1 and not rig.client.connected
+
+
+# ---- writes (C4) ------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("profile", [M366, M298], ids=["mwh366", "mwh298"])
+@pytest.mark.parametrize(("key", "value"), [("power", True), ("power_mode", 1)])
+async def test_unverified_profiles_refuse_every_write_before_any_io(profile, key, value):
+    """C4.1"""
+    rig = make_rig(profile)
+    with pytest.raises(PermissionError):
+        await rig.client.write(key, value)
+    assert rig.fake.calls == [] and rig.connects == 0
+
+
+@pytest.mark.parametrize("key", ["unit_id", "forced_defrost", "factory_reset", "pump_mode", "operating_mode"])
+async def test_a_key_off_the_allowlist_is_refused_even_when_verified(key):
+    """C4.1, C4.6 (mwh366)"""
+    rig = make_rig(V366)
+    with pytest.raises(PermissionError):
+        await rig.client.write(key, 1)
+    assert rig.fake.calls == [] and rig.connects == 0
+
+
+@pytest.mark.parametrize(
+    ("key", "value"), [("power_mode", 4), ("power_mode", 1.5), ("power_mode", -1), ("power", 1), ("power", "on")]
+)
+async def test_a_bad_value_is_refused_before_any_io(key, value):
+    """C4.2"""
+    rig = make_rig(V366)
+    with pytest.raises(ValueError):
+        await rig.client.write(key, value)
+    assert rig.fake.calls == [] and rig.connects == 0
+
+
+async def test_a_confirmed_coil_write():
+    """C4.3"""
+    rig = make_rig(V366, script=[ack(), bits([True] * 48)])
+    result = await rig.client.write("power", True)
+    assert (result.status, result.written, result.read_back) == (WriteStatus.CONFIRMED, 1, 1)
+    write, read = rig.fake.calls
+    assert (write.method, write.address, write.value) == ("write_coil", 0, True)
+    assert (read.method, read.address, read.count) == ("read_coils", 0, 48)
+
+
+async def test_a_confirmed_holding_write_reads_back_through_the_plan_block():
+    """C4.3: power_mode is holding 1, read back through the block starting at 0."""
+    rig = make_rig(V366, script=[ack(), registers([0, 3, 0])])
+    result = await rig.client.write("power_mode", 3)
+    assert result.status is WriteStatus.CONFIRMED and result.read_back == 3
+    write, read = rig.fake.calls
+    assert (write.method, write.address, write.value) == ("write_register", 1, 3)
+    assert (read.method, read.address, read.count) == ("read_holding_registers", 0, 3)
+
+
+async def test_a_different_read_back_is_a_mismatch_with_both_values():
+    """C4.4"""
+    rig = make_rig(V366, script=[ack(), registers([0, 1, 0])])
+    result = await rig.client.write("power_mode", 3)
+    assert (result.status, result.written, result.read_back) == (WriteStatus.MISMATCH, 3, 1)
+    assert [c.method for c in rig.fake.calls] == ["write_register", "read_holding_registers"]  # no second write
+
+
+@pytest.mark.parametrize(
+    ("script", "reason", "code"),
+    [
+        ([no_reply()], FailReason.NO_REPLY, None),
+        ([error(3)], "refused", 3),
+        ([error(0x0B)], FailReason.GATEWAY_EXCEPTION, 0x0B),
+        ([lost()], FailReason.CONNECTION_LOST, None),
+        ([ack(), no_reply()], FailReason.NO_REPLY, None),
+        ([ack(), error(2)], "refused", 2),
+        ([ack(), lost()], FailReason.CONNECTION_LOST, None),
+    ],
+    ids=["timeout", "refused", "gateway", "lost", "readback-timeout", "readback-refused", "readback-lost"],
+)
+async def test_a_failed_write_or_read_back_is_reported_and_never_retried(script, reason, code):
+    """C4.5"""
+    rig = make_rig(V366, script=script)
+    result = await rig.client.write("power_mode", 2)
+    assert result.status is WriteStatus.FAILED and result.reason == reason and result.exception_code == code
+    assert [c.method for c in rig.fake.calls].count("write_register") == 1
+    assert len(rig.fake.calls) == len(script)
+
+
+async def test_after_a_write_timeout_on_rtu_the_next_write_reopens_the_stream():
+    clock = FakeClock()
+    first = FakeWritableClient(clock, [no_reply()])
+    second = FakeWritableClient(clock, [ack(), registers([0, 2, 0])])
+    rig = Rig(V366, first, second, clock=clock, framing=Framing.RTU)
+    assert (await rig.client.write("power_mode", 2)).status is WriteStatus.FAILED
+    assert (await rig.client.write("power_mode", 2)).status is WriteStatus.CONFIRMED
+    assert first.closed == 1 and rig.connects == 2
+
+
+@pytest.mark.parametrize(
+    ("profile", "writable"),
+    [
+        (
+            V298,
+            {"power", "operating_mode", "power_mode", "target_temp_auto", "target_temp_heating", "target_temp_cooling"},
+        ),
+        (V366, {"power", "power_mode"}),
+    ],
+    ids=["mwh298", "mwh366"],
+)
+async def test_only_the_intended_allowlist_is_writable_on_a_verified_copy(profile, writable):
+    """C4.6"""
+    rig = make_rig(profile)
+    refused = []
+    for register in profile.registers:
+        try:
+            if register.key in writable:
+                continue
+            await rig.client.write(register.key, 0)
+        except PermissionError:
+            refused.append(register.key)
+    assert set(refused) == {r.key for r in profile.registers} - writable
+    assert rig.fake.calls == [] and rig.connects == 0
+
+
+async def test_mwh298_holding_write_uses_function_06_to_its_own_address():
+    """C4.6: the setpoint is holding 2; its block starts at 0."""
+    rig = make_rig(V298, script=[ack(), registers([0, 0, 112])])
+    result = await rig.client.write("target_temp_auto", 26.0)
+    assert result.status is WriteStatus.CONFIRMED and result.written == 112
+    write, read = rig.fake.calls
+    assert (write.method, write.address, write.value) == ("write_register", 2, 112)
+    assert (read.address, read.count) == (0, 3)
+
+
+async def test_write_without_a_covering_poll_block_is_refused():
+    """Cannot happen with a validated profile (B7.3); the client still refuses rather than write blind."""
+    rig = make_rig(V366)
+    rig.client._profile = _Uncovered(V366)
+    with pytest.raises(PermissionError, match="read back"):
+        await rig.client.write("power", True)
+    assert rig.fake.calls == []
+
+
+class _Uncovered:
+    """A profile that finds no poll block for any register."""
+
+    def __init__(self, inner):
+        self._inner = inner
+
+    def poll_block_for(self, register):
+        return None
+
+    def __getattr__(self, name):
+        return getattr(self._inner, name)
+
+
+async def test_read_block_after_an_rtu_timeout_reopens_the_socket_like_poll_and_write():
+    clock = FakeClock()
+    first = FakeWritableClient(clock, [no_reply()])
+    second = FakeWritableClient(clock, [registers([1, 2, 3])])
+    rig = Rig(M366, first, second, clock=clock, framing=Framing.RTU)
+    assert (await rig.client.read_block(BlockDef(H, 0, 3))).reason is FailReason.NO_REPLY
+    result = await rig.client.read_block(BlockDef(H, 0, 3))
+    assert result.outcome is Outcome.OK and not result.unconfirmed
+    assert first.closed == 1 and rig.connects == 2
+
+
+async def test_the_real_connection_helper_switches_pymodbus_disconnect_counter_off(monkeypatch):
+    """C3.7: the default connector goes through open_client, which disables the library's counter."""
+    from types import SimpleNamespace
+
+    made = []
+
+    class FakeTcp(FakeWritableClient):
+        def __init__(self, host, **kwargs):
+            super().__init__(FakeClock(), [registers([1, 2, 3])])
+            self.ctx = SimpleNamespace(max_until_disconnect=3, count_until_disconnect=3)
+            self.kwargs = kwargs
+            made.append(self)
+
+        async def connect(self):
+            return True
+
+    monkeypatch.setattr("app.modbus.readonly_link.AsyncModbusTcpClient", FakeTcp)
+    client = ModbusClient(M366, host="gw", port=502)
+    assert (await client.read_block(BlockDef(H, 0, 3))).outcome is Outcome.OK
+    assert made[0].ctx.max_until_disconnect >= 10**9 and made[0].ctx.count_until_disconnect >= 10**9
+    assert made[0].kwargs["retries"] == 0 and made[0].kwargs["reconnect_delay"] == 0

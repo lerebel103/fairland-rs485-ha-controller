@@ -177,3 +177,45 @@ def test_invalid_register_definitions_are_rejected(kwargs):
 def test_read_rules_is_frozen():
     with pytest.raises(AttributeError):
         ReadRules.__setattr__(MAX8, "bit_count", 1)
+
+
+# ---- poll plan (B7) -----------------------------------------------------------
+
+
+def test_poll_block_breaking_the_read_rules_is_rejected():
+    """B7.1"""
+    with pytest.raises(ValueError, match="poll block"):
+        _profile(poll_blocks=(*mwh366.PROFILE.poll_blocks, BlockDef(H, 0, 9)))
+    with pytest.raises(ValueError, match="poll block"):
+        replace(mwh298.PROFILE, poll_blocks=(*mwh298.PROFILE.poll_blocks, BlockDef(H, 24, 3)))
+
+
+def test_pollable_register_outside_the_plan_is_rejected():
+    """B7.2"""
+    with pytest.raises(ValueError, match="not covered by the poll plan"):
+        _profile(registers=(*mwh366.REGISTERS, _reg("extra", H, 90)))
+    # the same register, marked as not polled, is accepted
+    profile = _profile(registers=(*mwh366.REGISTERS, _reg("extra", H, 90, poll=False)))
+    assert not profile.covered_by_poll(profile.register("extra"))
+
+
+def test_dropping_a_block_leaves_its_registers_uncovered():
+    """B7.2"""
+    plan = tuple(b for b in mwh366.PROFILE.poll_blocks if b != BlockDef(I, 0, 3))
+    with pytest.raises(ValueError, match="not covered by the poll plan"):
+        _profile(poll_blocks=plan)
+
+
+def test_writable_register_outside_the_plan_is_rejected():
+    """B7.3: even when it is marked poll=False, a writable register must be readable back."""
+    power = replace(mwh366.PROFILE.register("power"), poll=False)
+    registers = tuple(power if r.key == "power" else r for r in mwh366.REGISTERS)
+    plan = tuple(b for b in mwh366.PROFILE.poll_blocks if b != BlockDef(C, 0, 48))
+    with pytest.raises(ValueError, match="writable register 'power'"):
+        _profile(registers=registers, poll_blocks=plan)
+
+
+def test_poll_block_for_finds_the_first_covering_block():
+    profile = mwh366.PROFILE
+    assert profile.poll_block_for(profile.register("power_mode")) == BlockDef(H, 0, 3)
+    assert profile.poll_block_for(profile.register("unit_id")) is None

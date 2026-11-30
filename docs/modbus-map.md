@@ -30,7 +30,8 @@ These come from the vendor protocol notes and are binding on all code that talks
 1. **Read shapes follow the board.** A read must use the selected board's allowed count and first addresses. For `mwh298` these are fixed (48 bits; exactly 3 registers from labelled first addresses) and any other shape "may return incorrect data". For `mwh366` register reads may be up to 8 long from any first address.
 2. **Request spacing.** Leave at least 60 ms between two requests, one request at a time, one master on the bus.
 3. **Writes are single-point.** Function 05 for a coil, function 06 for a holding register.
-4. **Probe exception.** Only the read-only probe's `--extended` flag may read off the allowed first addresses, and only for `mwh298`. `mwh366` has no extended blocks.
+4. **Poll plan.** The controller reads only the blocks of the board's `poll_blocks` (shown in the **Read rules** table), each satisfying rule 1. Every polled register and every intended writable register is covered by it, so a write can be read back.
+5. **Probe exception.** Only the read-only probe's `--extended` flag may read off the allowed first addresses, and only for `mwh298`. `mwh366` has no extended blocks.
 
 ## Decoding
 
@@ -53,5 +54,7 @@ Each register carries an **intended** write flag, shown in the **Write** column 
 - **—**: read-only on the pump.
 
 **Writes are gated on verification.** A profile marked `unverified` permits no write at all, whatever its intended allowlist. Both shipped profiles are unverified. `BoardProfile.may_write` is true only for a verified profile and a register on its intended allowlist, and `app/modbus/codec.py` refuses to encode a value otherwise. Marking a profile verified, and moving a register to **app**, each need an approved OpenSpec change. Unit tests in `tests/unit/test_boards.py` pin both allowlists.
+
+**Writes are confirmed and never retried.** `ModbusClient.write` encodes through the codec first (so an unverified profile, an off-allowlist key or a bad value is refused before any I/O, a connection attempt included), sends function 05 or 06 once, then reads the value back through the poll-plan block that covers it and reports `confirmed`, `mismatch` (both raw values) or `failed` (with the reason). A repeated write after a timeout could double-apply, so a failure is reported, not retried. The first live write needs its own approved change.
 
 The same raw value can select a different mode on different families (holding register 1: smart is 0 on `mwh298` and 1 on `mwh366`), so a value must only ever be encoded through the profile of the board in use.

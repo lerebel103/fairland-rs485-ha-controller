@@ -72,6 +72,7 @@ class Register:
     evidence: Evidence = Evidence.VENDOR
     notes: str = ""
     zero_means_unsupported: bool = False
+    poll: bool = True  # False: not read each cycle (service parameter, or not reachable by the board's read shapes)
 
     def __post_init__(self) -> None:
         if self.address < 0:
@@ -168,6 +169,7 @@ class BoardProfile:
     fault_block_start: int | None
     probe_blocks: tuple[BlockDef, ...]
     probe_extended_blocks: tuple[BlockDef, ...]
+    poll_blocks: tuple[BlockDef, ...]  # the ordered reads of one poll cycle
     text_fields: tuple[TextField, ...]  # rendered as text, two renderings
     raw_fields: tuple[TextField, ...]  # labelled raw values not in `registers`
     verification: Verification
@@ -189,6 +191,15 @@ class BoardProfile:
         for block in self.probe_extended_blocks:
             if not self.read_rules.count_allowed(block):
                 raise ValueError(f"{self.key}: extended probe block {block} has a count the read rules forbid")
+
+        for block in self.poll_blocks:
+            if not self.read_rules.allows(block):
+                raise ValueError(f"{self.key}: poll block {block} breaks the read rules")
+        for register in self.registers:
+            if register.poll and not self.covered_by_poll(register):
+                raise ValueError(f"{self.key}: register '{register.key}' is not covered by the poll plan")
+            if register.app_writable and not self.covered_by_poll(register):
+                raise ValueError(f"{self.key}: writable register '{register.key}' is not covered by the poll plan")
 
         known = set(keys)
         for key in self.value_names:
@@ -234,6 +245,16 @@ class BoardProfile:
             if register.table is table and register.address == address:
                 return register
         return None
+
+    def poll_block_for(self, register: Register) -> BlockDef | None:
+        """The first poll-plan block that covers this register, or None."""
+        for block in self.poll_blocks:
+            if block.table is register.table and block.start <= register.address < block.start + block.count:
+                return block
+        return None
+
+    def covered_by_poll(self, register: Register) -> bool:
+        return self.poll_block_for(register) is not None
 
     @property
     def intended_writable_keys(self) -> frozenset[str]:
