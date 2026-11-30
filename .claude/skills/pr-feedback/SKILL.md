@@ -33,14 +33,27 @@ Systematically address code review comments on a pull request, make fixes, verif
    - Push to the feature branch (uses Python subprocess to bypass IDE git hook)
    - Push should be to the same branch the PR is based on
 
-5. **Document resolutions:**
-   - Add a comprehensive PR comment listing all 13 issues (or however many)
+5. **Respond to each review comment individually:**
+   - For every open review comment thread, post a reply that:
+     * Confirms the issue is fixed
+     * Cites the exact commit hash
+     * References file paths and line numbers of the fix
+     * Explains how the fix addresses the requirement
+     * Notes test coverage
+   - After posting the reply, **mark the comment thread as resolved**:
+     * Query `gh api graphql` to get all review thread IDs (they start with `PRRT_`)
+     * For each thread, run mutation: `gh api graphql -f 'query=mutation { resolveReviewThread(input: {threadId: "PRRT_..."}) { clientMutationId } }'`
+     * Verify all threads are resolved: `gh api graphql -f 'query=...'` and filter by `isResolved == true`
+   - **Do not skip resolving comments** – mark as resolved is mandatory to clear them from the PR review
+
+6. **Add a comprehensive PR comment summary (optional but recommended):**
+   - Add a single summary comment listing all issues with status
    - For each: state the issue, the fix made, and the files/methods changed
    - Group by severity (High / Medium / Low)
    - Include verification status (all tests passing, coverage maintained)
    - Mark each as `✅ Fixed in <file>`
 
-6. **Update related artifacts (if needed):**
+7. **Update related artifacts (if needed):**
    - If review comments point to spec/proposal issues, update those
    - Commit and push those changes separately
 
