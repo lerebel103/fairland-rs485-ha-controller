@@ -1,14 +1,26 @@
-# MQTT broker (required)
-mqtt_host: "192.168.1.10"
-mqtt_port: 1883
-mqtt_username: "ha_user"
-mqtt_password: "secret"
+# MQTT broker configuration (required: host)
+broker:
+  host: "192.168.1.10"
+  port: 1883                     # optional, default 1883
+  username: "ha_user"            # optional
+  password: "secret"             # optional
 
 # Modbus TCP gateway wired to the heat pump's RS485 header.
 # The gateway must be in "Modbus TCP to RTU" mode, serial 9600 8N1.
-modbus_host: "192.168.1.40"
-modbus_port: 4196          # Waveshare default
-modbus_unit_id: 1
+# Required: host. Others have sensible defaults.
+gateway:
+  host: "192.168.1.40"
+  port: 4196                     # optional, default 4196 (Waveshare default)
+  unit_id: 1                     # optional, default 1 (range 1-247)
+  framing: "auto"                # optional, one of: auto, RTU_OVER_TCP, TCP
 
-# How often the heat pump is polled, in seconds
-poll_interval_s: 10
+# Heat pump board profile
+board:
+  profile: "mwh366"              # optional, default mwh366 (or mwh298)
+
+# Control and polling settings
+control:
+  poll_interval_s: 10            # optional, default 10 (must be > 0)
+  heating_target_c: 28           # optional, temperature in °C (within board range)
+  cooling_target_c: 20           # optional, temperature in °C (within board range)
+

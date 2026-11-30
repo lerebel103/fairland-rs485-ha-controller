@@ -26,7 +26,7 @@ target-version = "py314"
 select = ["E", "F", "W", "I", "N", "UP", "B", "A", "SIM"]
 
 [tool.ruff.lint.per-file-ignores]
-"tests/**" = ["SIM", "A"]
+"tests/**" = ["SIM", "A", "B017"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
