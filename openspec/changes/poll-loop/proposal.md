@@ -4,7 +4,7 @@
 
 The controller needs a background task that polls the heat pump on a regular interval, applies queued commands from Home Assistant, and publishes immutable snapshots to downstream modules (MQTT, diagnostics). This is the heartbeat that keeps the app connected and the state current. The poll loop orchestrates the client (spec-003: modbus-client), state management (spec-004: config-and-state), and later the MQTT publisher (spec-006–008). Until this change, there is no way to run the app end-to-end, and every later change depends on this one.
 
-**This change can reach the pump** (polls on every cycle). Polling is read-only and always approved; writes use the client's allowlist and are subject to spec-003 and the pump's verification status.
+**This change can reach the pump** (polls on every cycle). Polling is read-only but requires the user's go-ahead in the current session per AGENTS.md's live-hardware rule, even for reads. Writes use the client's allowlist and are subject to spec-003 and the pump's verification status.
 
 ## What Changes
 
