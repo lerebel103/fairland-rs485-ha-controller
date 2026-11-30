@@ -115,7 +115,7 @@ class TestPollCycle:
 
     @pytest.mark.asyncio
     async def test_partial_poll_results(self, poll_loop, mock_client):
-        """Test that partial poll results (complete=False) are still handled."""
+        """Test that partial poll results (complete=False) are still handled without changing connection state."""
         snapshot = make_snapshot({"power": 1}, complete=False)
         mock_client.poll.return_value = snapshot
 
@@ -127,7 +127,8 @@ class TestPollCycle:
         state = poll_loop.get_state()
         assert state.poll_snapshot is not None
         assert not state.poll_snapshot.complete
-        assert state.connection_state == ConnectionState.FAILED
+        # Partial polls preserve previous connection state (incomplete register coverage, not transport loss)
+        assert state.connection_state == ConnectionState.DISCONNECTED
 
 
 class TestStateImmutability:

@@ -66,3 +66,5 @@ class AppState:
     connection_state: ConnectionState
     last_write: LastWrite | None
     updated_at: datetime
+    poll_error_count: int = 0  # Cumulative failed polls
+    write_error_count: int = 0  # Cumulative failed writes
