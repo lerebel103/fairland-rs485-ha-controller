@@ -118,7 +118,9 @@ class ModbusClient:
         low, high = profile.unit_id_range
         if not low <= self._unit_id <= high:
             raise ValueError(f"unit id {self._unit_id} is outside {low}..{high} for board {profile.key}")
-        self._framing = framing
+        # A serial device always speaks RTU, so the RTU-only stale-stream and unconfirmed-reply
+        # handling must apply whatever framing the caller passed.
+        self._framing = Framing.RTU if serial_port else framing
 
         # Set up the connector with optional unit ID restorer for transparent gateways
         if connector is not None:
@@ -127,8 +129,9 @@ class ModbusClient:
             # Determine if we're using TCP or serial
             if serial_port:
                 # Serial RTU mode
+                serial_restorer = UnitIdRestorer() if restore_unit_id else None
                 self._connector = lambda: open_serial_client(
-                    serial_port, baudrate, parity, bytesize, stopbits, timeout, restore_unit_id
+                    serial_port, baudrate, parity, bytesize, stopbits, timeout, trace_packet=serial_restorer
                 )
             else:
                 # TCP mode

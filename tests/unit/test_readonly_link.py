@@ -21,6 +21,7 @@ from app.modbus.readonly_link import (
     Outcome,
     ReadOnlyLink,
     open_client,
+    open_serial_client,
 )
 from tests.unit.fakes import FakeClient, FakeClock, bits, error, lost, no_reply, registers
 
@@ -490,3 +491,92 @@ async def test_with_transaction_ids_a_reply_after_a_timeout_is_confirmed():
     link = order_matched_link(no_reply(), registers([1, 2, 3]), order_matched=False)
     await link.read_block(spec(Table.HOLDING, 0))
     assert (await link.read_block(spec(Table.HOLDING, 3))).unconfirmed is False
+
+
+# ---- open_serial_client ----
+
+
+class FakeSerialClient:
+    instances: list[FakeSerialClient] = []
+    behaviour = "ok"
+
+    def __init__(self, **kwargs):
+        self.kwargs, self.closed = kwargs, 0
+        self.ctx = SimpleNamespace(max_until_disconnect=3, count_until_disconnect=3)
+        FakeSerialClient.instances.append(self)
+
+    async def connect(self):
+        match FakeSerialClient.behaviour:
+            case "ok":
+                return True
+            case "false":
+                return False
+            case "raise":
+                raise OSError("no such device")
+            case "hang":
+                await asyncio.sleep(10)
+
+    def close(self):
+        self.closed += 1
+
+
+@pytest.fixture
+def fake_serial(monkeypatch):
+    FakeSerialClient.instances = []
+    FakeSerialClient.behaviour = "ok"
+    monkeypatch.setattr(readonly_link, "AsyncModbusSerialClient", FakeSerialClient)
+    return FakeSerialClient
+
+
+async def test_open_serial_client_uses_rtu_framing_and_the_serial_parameters(fake_serial):
+    client = await open_serial_client("/dev/ttyUSB0", 19200, "E", 7, 2, 1.5)
+    assert client is fake_serial.instances[0]
+    assert client.kwargs == {
+        "port": "/dev/ttyUSB0",
+        "framer": FramerType.RTU,
+        "baudrate": 19200,
+        "parity": "E",
+        "bytesize": 7,
+        "stopbits": 2,
+        "timeout": 1.5,
+        "retries": 0,
+        "reconnect_delay": 0,
+    }
+    assert client.closed == 0
+
+
+async def test_open_serial_client_defaults_are_9600_8n1(fake_serial):
+    client = await open_serial_client("/dev/ttyUSB0")
+    assert (client.kwargs["baudrate"], client.kwargs["parity"]) == (9600, "N")
+    assert (client.kwargs["bytesize"], client.kwargs["stopbits"], client.kwargs["timeout"]) == (8, 1, 3.0)
+
+
+async def test_open_serial_client_passes_the_trace_hook(fake_serial):
+    def hook(sending, data):
+        return data
+
+    client = await open_serial_client("/dev/ttyUSB0", trace_packet=hook)
+    assert client.kwargs["trace_packet"] is hook
+
+
+async def test_open_serial_client_switches_the_disconnect_counter_off(fake_serial):
+    client = await open_serial_client("/dev/ttyUSB0")
+    assert client.ctx.max_until_disconnect >= 10**9 and client.ctx.count_until_disconnect >= 10**9
+
+
+@pytest.mark.parametrize("behaviour", ["false", "raise", "hang"])
+async def test_open_serial_client_failure_closes_and_raises(fake_serial, behaviour):
+    fake_serial.behaviour = behaviour
+    with pytest.raises(ConnectionError, match="serial port /dev/ttyUSB0"):
+        await open_serial_client("/dev/ttyUSB0", timeout=0.01)
+    assert fake_serial.instances[0].closed == 1
+
+
+async def test_open_serial_client_cancellation_closes(fake_serial):
+    fake_serial.behaviour = "hang"
+    task = asyncio.ensure_future(open_serial_client("/dev/ttyUSB0", timeout=10))
+    await asyncio.sleep(0.01)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert fake_serial.instances[0].closed == 1

@@ -632,3 +632,83 @@ async def test_the_real_connection_helper_switches_pymodbus_disconnect_counter_o
     assert (await client.read_block(BlockDef(H, 0, 3))).outcome is Outcome.OK
     assert made[0].ctx.max_until_disconnect >= 10**9 and made[0].ctx.count_until_disconnect >= 10**9
     assert made[0].kwargs["retries"] == 0 and made[0].kwargs["reconnect_delay"] == 0
+
+
+# ---- serial connector ------------------------------------------------------------------------------
+
+
+@pytest.fixture
+def serial_opens(monkeypatch):
+    """Replace both connection helpers; record every serial open and the clients it hands out."""
+    opened, clients = [], []
+
+    async def fake_open_serial(port, baudrate, parity, bytesize, stopbits, timeout, trace_packet=None):
+        opened.append((port, baudrate, parity, bytesize, stopbits, timeout, trace_packet))
+        return clients.pop(0)
+
+    async def fake_open_tcp(*a, **kw):
+        raise AssertionError("a serial client must not open a TCP connection")
+
+    monkeypatch.setattr("app.modbus.client.open_serial_client", fake_open_serial)
+    monkeypatch.setattr("app.modbus.client.open_client", fake_open_tcp)
+    return opened, clients
+
+
+async def test_serial_port_selects_the_serial_connector_with_its_parameters(serial_opens):
+    opened, clients = serial_opens
+    clients.append(FakeWritableClient(FakeClock(), [registers([1, 2, 3])]))
+    client = ModbusClient(
+        M366, serial_port="/dev/ttyUSB0", baudrate=19200, parity="E", bytesize=7, stopbits=2, timeout=1.5
+    )
+    assert (await client.read_block(BlockDef(H, 0, 3))).outcome is Outcome.OK
+    assert opened == [("/dev/ttyUSB0", 19200, "E", 7, 2, 1.5, None)]
+
+
+async def test_no_serial_port_still_selects_the_tcp_connector(monkeypatch):
+    seen = []
+
+    async def fake_open(host, port, timeout, framing):
+        seen.append(host)
+        return FakeWritableClient(FakeClock(), [registers([1, 2, 3])])
+
+    async def no_serial(*a, **kw):
+        raise AssertionError("TCP must not open a serial port")
+
+    monkeypatch.setattr("app.modbus.client.open_client", fake_open)
+    monkeypatch.setattr("app.modbus.client.open_serial_client", no_serial)
+    await ModbusClient(M366, host="gw").read_block(BlockDef(H, 0, 3))
+    assert seen == ["gw"]
+
+
+async def test_serial_restore_unit_id_installs_the_restorer(serial_opens):
+    from app.modbus.rtu_repair import UnitIdRestorer
+
+    opened, clients = serial_opens
+    clients.append(FakeWritableClient(FakeClock(), [registers([1, 2, 3])]))
+    await ModbusClient(M366, serial_port="/dev/ttyUSB0", restore_unit_id=True).read_block(BlockDef(H, 0, 3))
+    assert isinstance(opened[0][6], UnitIdRestorer)
+
+
+async def test_serial_is_always_rtu_so_a_timeout_drops_the_connection(serial_opens):
+    """Whatever framing is passed, a serial client closes after a timeout and does not reuse a stale stream."""
+    opened, clients = serial_opens
+    clock = FakeClock()
+    first = FakeWritableClient(clock, [no_reply()])
+    second = FakeWritableClient(clock, [registers([1, 2, 3])])
+    clients.extend([first, second])
+    client = ModbusClient(
+        M366, serial_port="/dev/ttyUSB0", framing=Framing.TCP, sleep=clock.sleep, monotonic=clock.monotonic
+    )
+    assert (await client.read_block(BlockDef(H, 0, 3))).reason is FailReason.NO_REPLY
+    result = await client.read_block(BlockDef(H, 0, 3))
+    assert result.outcome is Outcome.OK and not result.unconfirmed
+    assert first.closed == 1 and len(opened) == 2
+
+
+async def test_a_failed_serial_connection_is_a_connection_failure(monkeypatch):
+    async def refuse(*a, **kw):
+        raise ConnectionError("could not connect to serial port /dev/ttyUSB0")
+
+    monkeypatch.setattr("app.modbus.client.open_serial_client", refuse)
+    result = await ModbusClient(M366, serial_port="/dev/ttyUSB0").read_block(BlockDef(H, 0, 3))
+    assert result.outcome is Outcome.FAILED and result.reason is FailReason.CONNECTION_LOST

@@ -5,18 +5,74 @@ import asyncio
 import contextlib
 import logging
 import signal
+import time
 from datetime import UTC, datetime
 from pathlib import Path
 
-from app.config import load_config
+from app.config import ConfigError, ModbusConfig, load_config
 from app.control.poll_loop import PollLoop
+from app.modbus import codec
 from app.modbus.boards import get_profile
 from app.modbus.client import ModbusClient
+from app.modbus.model import BoardProfile
 from app.modbus.readonly_link import Framing
 from app.state import AppState, ConnectionState, ControlSettings
 from app.version import __version__
 
 logger = logging.getLogger(__name__)
+
+
+_FRAMINGS = {"RTU_OVER_TCP": Framing.RTU, "RTU": Framing.RTU, "TCP": Framing.TCP, "AUTO": Framing.TCP}
+
+
+def build_client(modbus: ModbusConfig, board_profile: BoardProfile) -> ModbusClient:
+    """Create the Modbus client for the configured connection: TCP gateway or serial device."""
+    if modbus.mode == "tcp":
+        # "auto" resolves to Modbus TCP, which works with gateways that convert to RTU
+        try:
+            framing = _FRAMINGS[modbus.framing.upper()]
+        except KeyError:
+            raise ValueError(f"Unknown framing: {modbus.framing}") from None
+        logger.info(f"Connecting to Modbus TCP gateway at {modbus.host}:{modbus.port}")
+        return ModbusClient(
+            board_profile,
+            host=modbus.host or "",
+            port=modbus.port or 502,
+            unit_id=modbus.unit_id,
+            framing=framing,
+            restore_unit_id=modbus.restore_unit_id,
+            timeout=modbus.timeout,
+        )
+    if modbus.mode == "serial":
+        logger.info(f"Connecting to Modbus RTU device at {modbus.serial_port}")
+        return ModbusClient(
+            board_profile,
+            serial_port=modbus.serial_port or "",
+            baudrate=modbus.baudrate,
+            parity=modbus.parity,
+            bytesize=modbus.bytesize,
+            stopbits=modbus.stopbits,
+            unit_id=modbus.unit_id,
+            framing=Framing.RTU,  # always RTU for serial
+            restore_unit_id=modbus.restore_unit_id,
+            timeout=modbus.timeout,
+        )
+    raise ValueError(f"Unknown modbus mode: {modbus.mode}")
+
+
+def describe_value(board_profile: BoardProfile, key: str, value: int | bool) -> str:
+    """Render a raw register value using the selected profile's names, codec and unit."""
+    try:
+        register = board_profile.register(key)
+    except KeyError:
+        return str(value)
+    names = board_profile.value_names.get(key)
+    if names is not None and not isinstance(value, bool):
+        return names.get(int(value), f"unknown({value})")
+    decoded = codec.decode(register, value)
+    if isinstance(decoded, bool):
+        return "ON" if decoded else "OFF"
+    return f"{decoded} {register.unit}".strip()
 
 
 async def main_async(config_path: str) -> int:
@@ -37,7 +93,7 @@ async def main_async(config_path: str) -> int:
 
     try:
         config = load_config(config_path)
-    except (ValueError, KeyError, FileNotFoundError) as e:
+    except (ConfigError, ValueError, KeyError, FileNotFoundError) as e:
         logger.error(f"Error: Invalid config - {e}")
         return 1
 
@@ -49,52 +105,7 @@ async def main_async(config_path: str) -> int:
 
     # Create Modbus client
     try:
-        config_modbus = config.modbus
-
-        if config_modbus.mode == "tcp":
-            # TCP gateway mode
-            # Map config framing to readonly_link Framing enum
-            # Config accepts "RTU_OVER_TCP", "TCP", "auto"
-            # readonly_link Framing enum has "tcp" and "rtu"
-            config_framing = config_modbus.framing.upper()
-            if config_framing == "RTU_OVER_TCP" or config_framing == "RTU":
-                framing = Framing.RTU
-            elif config_framing == "TCP":
-                framing = Framing.TCP
-            elif config_framing == "AUTO":
-                # For auto, default to TCP (Modbus TCP mode), which works with standard gateways
-                framing = Framing.TCP
-            else:
-                raise ValueError(f"Unknown framing: {config_modbus.framing}")
-
-            logger.info(f"Connecting to Modbus TCP gateway at {config_modbus.host}:{config_modbus.port}")
-            client = ModbusClient(
-                board_profile,
-                host=config_modbus.host,
-                port=config_modbus.port,
-                unit_id=config_modbus.unit_id,
-                framing=framing,
-                restore_unit_id=config_modbus.restore_unit_id,
-                timeout=config_modbus.timeout,
-            )
-        elif config_modbus.mode == "serial":
-            # Serial RTU mode (direct USB device)
-            logger.info(f"Connecting to Modbus RTU device at {config_modbus.serial_port}")
-            client = ModbusClient(
-                board_profile,
-                serial_port=config_modbus.serial_port,
-                baudrate=config_modbus.baudrate,
-                parity=config_modbus.parity,
-                bytesize=config_modbus.bytesize,
-                stopbits=config_modbus.stopbits,
-                unit_id=config_modbus.unit_id,
-                framing=Framing.RTU,  # Always RTU for serial
-                restore_unit_id=config_modbus.restore_unit_id,
-                timeout=config_modbus.timeout,
-            )
-        else:
-            raise ValueError(f"Unknown modbus mode: {config_modbus.mode}")
-
+        client = build_client(config.modbus, board_profile)
     except Exception as e:
         logger.error(f"Error: Failed to create Modbus client - {e}")
         return 1
@@ -131,7 +142,7 @@ async def main_async(config_path: str) -> int:
         """
         nonlocal prev_connection_state
 
-        cycle_count = 0
+        last_logged = time.monotonic()
         while True:
             await asyncio.sleep(1)  # Check state frequently
 
@@ -144,8 +155,8 @@ async def main_async(config_path: str) -> int:
                 prev_connection_state = current_state.connection_state
 
             # Every poll interval, log status (even if poll failed)
-            cycle_count += 1
-            if cycle_count % int(config.control.poll_interval_s) == 0:
+            if time.monotonic() - last_logged >= config.control.poll_interval_s:
+                last_logged = time.monotonic()
                 if current_state.poll_snapshot is not None:
                     snapshot = current_state.poll_snapshot
 
@@ -155,33 +166,7 @@ async def main_async(config_path: str) -> int:
 
                     # Log each register value
                     for key, value in sorted(snapshot.values.items()):
-                        register_name = key
-                        decoded_value = str(value)
-
-                        # Decode boolean values
-                        if isinstance(value, bool) or key == "power":
-                            decoded_value = "ON" if value else "OFF"
-                        elif key == "operating_mode" and isinstance(value, int):
-                            modes = {
-                                0: "Standby",
-                                1: "Heating",
-                                2: "Cooling",
-                                3: "Auto",
-                            }
-                            decoded_value = modes.get(value, f"Unknown({value})")
-                        elif key == "power_mode" and isinstance(value, int):
-                            modes = {
-                                0: "Standby",
-                                1: "Medium power",
-                                2: "Full power",
-                            }
-                            decoded_value = modes.get(value, f"Unknown({value})")
-                        elif "setpoint" in key and isinstance(value, int):
-                            # Temperature setpoints are in 0.1°C units
-                            decoded_value = f"{value / 100:.1f}°C"
-
-                        logger.info(f"[POLL] {register_name}: {value} ({decoded_value})")
-
+                        logger.info(f"[POLL] {key}: {value} ({describe_value(board_profile, key, value)})")
                     # Log block failures
                     for block in snapshot.blocks:
                         if block.outcome.name != "OK":
@@ -237,9 +222,10 @@ async def main_async(config_path: str) -> int:
             with contextlib.suppress(asyncio.TimeoutError, asyncio.CancelledError):
                 await asyncio.wait_for(logger_task, timeout=1)
 
+            final_state = poll_loop.get_state()
             logger.info(
-                f"Poll loop stopped. Final errors: {app_state.poll_error_count} polls, "
-                f"{app_state.write_error_count} writes"
+                f"Poll loop stopped. Final errors: {final_state.poll_error_count} polls, "
+                f"{final_state.write_error_count} writes"
             )
 
     try:

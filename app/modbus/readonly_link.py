@@ -125,13 +125,13 @@ async def open_serial_client(
     bytesize: int = 8,
     stopbits: int = 1,
     timeout: float = 3.0,
-    restore_unit_id: bool = False,
     trace_packet: Callable[[bool, bytes], bytes] | None = None,
 ) -> ReadClient:
     """Connect to a serial RTU device with pymodbus' automatic retries and reconnection switched off.
 
     RTU frames have no transaction ids; replies are matched by order, which
-    is safe because the link sends one request at a time.
+    is safe because the link sends one request at a time. Pass a `UnitIdRestorer` as
+    `trace_packet` to repair replies that lost their unit id byte.
     """
     extra = {"trace_packet": trace_packet} if trace_packet is not None else {}
     client = AsyncModbusSerialClient(

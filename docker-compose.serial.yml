@@ -1,0 +1,16 @@
+# Optional override for a USB RS485 adapter (modbus.mode: serial in config.yaml).
+# TCP-only installations do not need it and need no adapter.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.serial.yml up -d
+#
+# Set the host device on the left to the adapter's path. The container path on the right
+# must match modbus.serial_port in config.yaml. A path that stays the same across
+# replugs, such as /dev/serial/by-id/usb-..., is safer than /dev/ttyUSB0.
+services:
+  fairland-rs485-ha-controller:
+    devices:
+      - /dev/ttyUSB0:/dev/ttyUSB0
+    # The image runs as a non-root user. Serial devices belong to the host's dialout group, so add
+    # that group by numeric id: the host's id (`stat -c %g /dev/ttyUSB0`), which usually is 20.
+    group_add:
+      - "20"

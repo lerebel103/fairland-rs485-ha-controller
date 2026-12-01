@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import math
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -48,7 +49,7 @@ class ModbusConfig:
     mode: str  # "tcp" or "serial"
     unit_id: int
     framing: str
-    restore_unit_id: bool = True
+    restore_unit_id: bool = False
     # TCP gateway fields
     host: str | None = None
     port: int | None = None
@@ -90,6 +91,18 @@ def _validate_framing(value: str, field_name: str) -> None:
     """Validate framing is a known value."""
     if value not in Framing.VALID:
         raise ConfigError(f"{field_name}: framing must be one of {Framing.VALID}, got {value}")
+
+
+def _parse_timeout(value: Any, field_name: str) -> float:
+    """Parse a timeout: a finite number above zero (numeric strings are accepted)."""
+    if isinstance(value, str):
+        try:
+            value = float(value)
+        except ValueError as e:
+            raise ConfigError(f"{field_name}: must be a number, got {value!r}") from e
+    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+        raise ConfigError(f"{field_name}: must be a finite number above zero, got {value!r}")
+    return float(value)
 
 
 def _validate_poll_interval(value: float, field_name: str) -> None:
@@ -176,28 +189,44 @@ def load_config(path: str | None = None) -> Config:
 
     broker = BrokerConfig(host=broker_host, port=broker_port, username=broker_username, password=broker_password)
 
-    # Extract modbus section (supports both TCP gateway and serial device)
-    modbus_dict = raw.get("modbus") or {}
+    # Extract modbus section (TCP gateway or serial device). A configuration written before the
+    # `modbus` section existed has a `gateway` section: read it as TCP with its old defaults
+    # (port 4196, no unit id restoration).
+    legacy = "modbus" not in raw and "gateway" in raw
+    section = "gateway" if legacy else "modbus"
+    modbus_dict = raw.get(section) or {}
+    if not isinstance(modbus_dict, dict):
+        raise ConfigError(f"{section}: must be a mapping, got {type(modbus_dict).__name__}")
 
     modbus_mode = modbus_dict.get("mode", "tcp")
     if not isinstance(modbus_mode, str) or modbus_mode not in ("tcp", "serial"):
-        raise ConfigError(f"modbus.mode: must be 'tcp' or 'serial', got {modbus_mode!r}")
+        raise ConfigError(f"{section}.mode: must be 'tcp' or 'serial', got {modbus_mode!r}")
 
     modbus_unit_id = modbus_dict.get("unit_id", 1)
     if isinstance(modbus_unit_id, str):
         try:
             modbus_unit_id = int(modbus_unit_id)
         except ValueError as e:
-            raise ConfigError(f"modbus.unit_id: must be an integer, got {modbus_unit_id}") from e
+            raise ConfigError(f"{section}.unit_id: must be an integer, got {modbus_unit_id}") from e
     if not isinstance(modbus_unit_id, int) or modbus_unit_id < 1 or modbus_unit_id > 247:
-        raise ConfigError(f"modbus.unit_id: must be an integer in range 1-247, got {modbus_unit_id}")
+        raise ConfigError(f"{section}.unit_id: must be an integer in range 1-247, got {modbus_unit_id}")
 
     modbus_framing = modbus_dict.get("framing", Framing.AUTO)
-    _validate_framing(modbus_framing, "modbus.framing")
+    _validate_framing(modbus_framing, f"{section}.framing")
 
-    modbus_restore_unit_id = modbus_dict.get("restore_unit_id", True)
+    # Restoring the unit id needs RTU frames, so it is on by default only where those are certain:
+    # serial, or TCP with explicit RTU_OVER_TCP framing. A legacy `gateway` section never had it.
+    restore_default = modbus_mode == "serial" or (modbus_framing == Framing.RTU_OVER_TCP and not legacy)
+    modbus_restore_unit_id = modbus_dict.get("restore_unit_id", restore_default)
     if not isinstance(modbus_restore_unit_id, bool):
-        raise ConfigError(f"modbus.restore_unit_id: must be a boolean, got {modbus_restore_unit_id}")
+        raise ConfigError(f"{section}.restore_unit_id: must be a boolean, got {modbus_restore_unit_id!r}")
+    if modbus_mode == "tcp" and modbus_restore_unit_id and modbus_framing != Framing.RTU_OVER_TCP:
+        raise ConfigError(
+            f"{section}.restore_unit_id: needs framing RTU_OVER_TCP (framing is {modbus_framing!r}); "
+            "set restore_unit_id to false or framing to RTU_OVER_TCP"
+        )
+
+    modbus_timeout = _parse_timeout(modbus_dict.get("timeout", 3.0), f"{section}.timeout")
 
     # TCP-specific fields
     modbus_host = None
@@ -205,15 +234,15 @@ def load_config(path: str | None = None) -> Config:
     if modbus_mode == "tcp":
         modbus_host = modbus_dict.get("host")
         if not modbus_host or not isinstance(modbus_host, str):
-            raise ConfigError("modbus.host: required when mode is 'tcp', must be a non-empty string")
+            raise ConfigError(f"{section}.host: required when mode is 'tcp', must be a non-empty string")
 
-        modbus_port = modbus_dict.get("port", 502)
+        modbus_port = modbus_dict.get("port", 4196 if legacy else 502)
         if isinstance(modbus_port, str):
             try:
                 modbus_port = int(modbus_port)
             except ValueError as e:
-                raise ConfigError(f"modbus.port: must be an integer, got {modbus_port}") from e
-        _validate_port(modbus_port, "modbus.port")
+                raise ConfigError(f"{section}.port: must be an integer, got {modbus_port}") from e
+        _validate_port(modbus_port, f"{section}.port")
 
     # Serial-specific fields
     modbus_serial_port = None
@@ -221,57 +250,47 @@ def load_config(path: str | None = None) -> Config:
     modbus_parity = "N"
     modbus_bytesize = 8
     modbus_stopbits = 1
-    modbus_timeout = 3.0
 
     if modbus_mode == "serial":
         modbus_serial_port = modbus_dict.get("serial_port")
         if not modbus_serial_port or not isinstance(modbus_serial_port, str):
-            raise ConfigError("modbus.serial_port: required when mode is 'serial', must be a non-empty string")
+            raise ConfigError(f"{section}.serial_port: required when mode is 'serial', must be a non-empty string")
 
         # Check that serial device is accessible
         serial_path = Path(modbus_serial_port)
         if not serial_path.exists():
-            raise ConfigError(f"modbus.serial_port: device does not exist: {modbus_serial_port}")
+            raise ConfigError(f"{section}.serial_port: device does not exist: {modbus_serial_port}")
 
         modbus_baudrate = modbus_dict.get("baudrate", 9600)
         if isinstance(modbus_baudrate, str):
             try:
                 modbus_baudrate = int(modbus_baudrate)
             except ValueError as e:
-                raise ConfigError(f"modbus.baudrate: must be an integer, got {modbus_baudrate}") from e
+                raise ConfigError(f"{section}.baudrate: must be an integer, got {modbus_baudrate}") from e
         if modbus_baudrate not in (300, 600, 1200, 2400, 4800, 9600, 19200, 38400, 57600, 115200):
-            raise ConfigError(f"modbus.baudrate: unsupported baud rate {modbus_baudrate}")
+            raise ConfigError(f"{section}.baudrate: unsupported baud rate {modbus_baudrate}")
 
         modbus_parity = modbus_dict.get("parity", "N")
         if modbus_parity not in ("N", "E", "O"):
-            raise ConfigError(f"modbus.parity: must be 'N', 'E', or 'O', got {modbus_parity!r}")
+            raise ConfigError(f"{section}.parity: must be 'N', 'E', or 'O', got {modbus_parity!r}")
 
         modbus_bytesize = modbus_dict.get("bytesize", 8)
         if isinstance(modbus_bytesize, str):
             try:
                 modbus_bytesize = int(modbus_bytesize)
             except ValueError as e:
-                raise ConfigError(f"modbus.bytesize: must be an integer, got {modbus_bytesize}") from e
+                raise ConfigError(f"{section}.bytesize: must be an integer, got {modbus_bytesize}") from e
         if modbus_bytesize not in (7, 8):
-            raise ConfigError(f"modbus.bytesize: must be 7 or 8, got {modbus_bytesize}")
+            raise ConfigError(f"{section}.bytesize: must be 7 or 8, got {modbus_bytesize}")
 
         modbus_stopbits = modbus_dict.get("stopbits", 1)
         if isinstance(modbus_stopbits, str):
             try:
                 modbus_stopbits = int(modbus_stopbits)
             except ValueError as e:
-                raise ConfigError(f"modbus.stopbits: must be an integer, got {modbus_stopbits}") from e
+                raise ConfigError(f"{section}.stopbits: must be an integer, got {modbus_stopbits}") from e
         if modbus_stopbits not in (1, 2):
-            raise ConfigError(f"modbus.stopbits: must be 1 or 2, got {modbus_stopbits}")
-
-        modbus_timeout = modbus_dict.get("timeout", 3.0)
-        if isinstance(modbus_timeout, str):
-            try:
-                modbus_timeout = float(modbus_timeout)
-            except ValueError as e:
-                raise ConfigError(f"modbus.timeout: must be a number, got {modbus_timeout}") from e
-        if modbus_timeout <= 0:
-            raise ConfigError(f"modbus.timeout: must be positive, got {modbus_timeout}")
+            raise ConfigError(f"{section}.stopbits: must be 1 or 2, got {modbus_stopbits}")
 
     modbus = ModbusConfig(
         mode=modbus_mode,
@@ -381,10 +400,10 @@ def merge_config_update(old: Config, update_dict: dict[str, Any]) -> Config:
         },
         "modbus": {
             "mode": old.modbus.mode,
-            "host": old.modbus.host,
-            "port": old.modbus.port,
             "unit_id": old.modbus.unit_id,
             "framing": old.modbus.framing,
+            "restore_unit_id": old.modbus.restore_unit_id,
+            "timeout": old.modbus.timeout,
         },
         "board": {
             "profile": old.board_profile_key,
@@ -395,6 +414,17 @@ def merge_config_update(old: Config, update_dict: dict[str, Any]) -> Config:
             "cooling_target_c": old.control.cooling_target_c,
         },
     }
+
+    if old.modbus.mode == "serial":
+        full_dict["modbus"].update(
+            serial_port=old.modbus.serial_port,
+            baudrate=old.modbus.baudrate,
+            parity=old.modbus.parity,
+            bytesize=old.modbus.bytesize,
+            stopbits=old.modbus.stopbits,
+        )
+    else:
+        full_dict["modbus"].update(host=old.modbus.host, port=old.modbus.port)
 
     if old.broker.username is not None:
         full_dict["broker"]["username"] = old.broker.username
