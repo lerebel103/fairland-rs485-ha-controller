@@ -7,11 +7,10 @@
 #   connected client and a serial device (typically a USB RS485 adapter). It
 #   knows nothing about Modbus: it does not parse, filter or convert frames.
 #   Clients must therefore speak Modbus RTU over TCP (the app and the probe
-#   with `--framing rtu`), exactly as with a transparent gateway such as the
-#   USR-WIFI232-610.
+#   with `--framing rtu`, or the controller with `framing: RTU_OVER_TCP`).
 #
-#   Use it to replace an unreliable wifi/serial gateway with a USB RS485
-#   adapter plugged into the machine running this script.
+#   Use it to expose a USB RS485 adapter plugged into the machine running this
+#   script as a TCP port.
 #
 # USAGE
 #   bin/serial-bridge.sh <serial-device> [options]

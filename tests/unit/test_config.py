@@ -622,7 +622,7 @@ def test_config_updater_set_initial_config():
     assert updater.get_config() is config
 
 
-# ---- review fixes: legacy section, restore default, timeout, merge ---------------------------------
+# ---- legacy section, timeout, merge ---------------------------------
 
 
 def write(path, data):
@@ -639,7 +639,6 @@ def test_legacy_gateway_section_is_read_unchanged(temp_config_file):
     config = load_config(temp_config_file)
     assert (config.modbus.mode, config.modbus.host, config.modbus.port) == ("tcp", "gw.local", 4196)
     assert config.modbus.unit_id == 3 and config.modbus.framing == "RTU_OVER_TCP"
-    assert config.modbus.restore_unit_id is False
 
 
 def test_legacy_gateway_errors_name_the_gateway_section(temp_config_file):
@@ -654,28 +653,9 @@ def test_modbus_section_wins_over_a_leftover_gateway_section(temp_config_file, v
     assert load_config(temp_config_file).modbus.host == "192.168.1.40"
 
 
-def test_default_tcp_config_does_not_restore_the_unit_id(temp_config_file, valid_config_dict):
-    write(temp_config_file, valid_config_dict)
-    assert load_config(temp_config_file).modbus.restore_unit_id is False
-
-
-def test_rtu_over_tcp_restores_the_unit_id_by_default(temp_config_file, valid_config_dict):
-    valid_config_dict["modbus"]["framing"] = "RTU_OVER_TCP"
-    write(temp_config_file, valid_config_dict)
-    assert load_config(temp_config_file).modbus.restore_unit_id is True
-
-
-@pytest.mark.parametrize("framing", ["auto", "TCP"])
-def test_restoring_the_unit_id_without_rtu_over_tcp_is_rejected(temp_config_file, valid_config_dict, framing):
-    valid_config_dict["modbus"].update(framing=framing, restore_unit_id=True)
-    write(temp_config_file, valid_config_dict)
-    with pytest.raises(ConfigError, match="restore_unit_id.*RTU_OVER_TCP"):
-        load_config(temp_config_file)
-
-
 def test_example_config_loads_unchanged():
     config = load_config("config.yaml.example")
-    assert config.modbus.mode == "tcp" and config.modbus.restore_unit_id is False
+    assert config.modbus.mode == "tcp" and config.modbus.framing == "auto"
 
 
 def test_tcp_timeout_is_honoured(temp_config_file, valid_config_dict):
@@ -708,16 +688,8 @@ def serial_config(tmp_path, **extra):
 
 
 def test_merge_keeps_every_serial_field(tmp_path, temp_config_file):
-    write(temp_config_file, serial_config(tmp_path, timeout=7, stopbits=2, restore_unit_id=False))
+    write(temp_config_file, serial_config(tmp_path, timeout=7, stopbits=2))
     old = load_config(temp_config_file)
     new = merge_config_update(old, {"poll_interval_s": 20})
     assert new.control.poll_interval_s == 20
     assert new.modbus == old.modbus
-
-
-def test_merge_keeps_an_explicit_tcp_restore_false(temp_config_file, valid_config_dict):
-    valid_config_dict["modbus"].update(framing="RTU_OVER_TCP", restore_unit_id=False, timeout=9)
-    write(temp_config_file, valid_config_dict)
-    old = load_config(temp_config_file)
-    new = merge_config_update(old, {"heating_target_c": 30})
-    assert new.modbus == old.modbus and new.modbus.restore_unit_id is False

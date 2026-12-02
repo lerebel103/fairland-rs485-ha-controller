@@ -30,7 +30,7 @@ A configuration written before the `modbus` section existed SHALL load unchanged
 
 #### Scenario: 2.1
 - **WHEN** the config has a `gateway` section and no `modbus` section
-- **THEN** the system SHALL read it as TCP mode with port default 4196 and unit-id restoration off, and SHALL name `gateway` in any error.
+- **THEN** the system SHALL read it as TCP mode with port default 4196, and SHALL name `gateway` in any error.
 
 #### Scenario: 2.2
 - **WHEN** the config has both sections
@@ -39,22 +39,6 @@ A configuration written before the `modbus` section existed SHALL load unchanged
 #### Scenario: 2.3
 - **WHEN** `config.yaml.example` is loaded
 - **THEN** the system SHALL accept it and create a client from it.
-
-### Requirement: Unit-id restoration (R3)
-
-The controller SHALL repair replies that lost their unit-id byte only where RTU frames are used.
-
-#### Scenario: 3.1
-- **WHEN** `restore_unit_id` is not set
-- **THEN** the system SHALL default it to true for serial mode and for TCP mode with framing `RTU_OVER_TCP`, and to false otherwise.
-
-#### Scenario: 3.2
-- **WHEN** TCP mode has `restore_unit_id: true` and framing `auto` or `TCP`
-- **THEN** the system SHALL raise a `ConfigError` naming `restore_unit_id`.
-
-#### Scenario: 3.3
-- **WHEN** a serial client is created with `restore_unit_id` true
-- **THEN** the system SHALL attach a unit-id restorer to the serial connection.
 
 ### Requirement: Timeout (R4)
 
@@ -72,11 +56,7 @@ The `modbus.timeout` option SHALL apply to both modes.
 
 #### Scenario: 5.1
 - **WHEN** a control setting is updated at runtime in serial mode
-- **THEN** the system SHALL keep the serial port, serial parameters, timeout and `restore_unit_id` of the current config.
-
-#### Scenario: 5.2
-- **WHEN** a control setting is updated at runtime in TCP mode with an explicit `restore_unit_id: false`
-- **THEN** the system SHALL keep it false.
+- **THEN** the system SHALL keep the serial port, serial parameters and timeout of the current config.
 
 ### Requirement: Startup and logging (R6)
 

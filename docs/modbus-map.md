@@ -18,8 +18,8 @@ The project's reference unit is a TiLAB TurboSilence AXCR21V, a rebadged Fairlan
 | Unit (slave) id | per board: `mwh298` 1; `mwh366` 1 to 16, changed through holding register 200 | vendor |
 | Pump role | slave; exactly one master on the bus | vendor |
 | Connection point | 4-pin header on the control board, labelled `B A G +12V` (or `+12`), often repeated on an external cabinet socket | community |
-| Gateway | Either a gateway in **Modbus TCP to RTU** mode (the app speaks Modbus TCP, the default), or a transparent gateway with RTU frames over TCP (`--framing rtu`). The reference setup uses a USR-WIFI232-610, which is transparent only | project decision |
-| Gateway TCP port | as configured on the gateway: 4196 is the Waveshare default, 502 on the reference setup | community |
+| Gateway | Either a gateway in **Modbus TCP to RTU** mode (the app speaks Modbus TCP, the default), or a transparent gateway with RTU frames over TCP (`--framing rtu`). The reference setup uses a transparent bridge (RTU frames over TCP) | project decision |
+| Gateway TCP port | as configured on the gateway: 502 on the reference setup (4196 is the Waveshare default) | community |
 
 On boards that carry the stock WiFi module on this header, that module is itself a Modbus master and must be unplugged while the gateway is connected. The reference unit's WiFi is built into the display, so there is nothing to unplug.
 

@@ -83,9 +83,7 @@ def test_unknown_tcp_framing_is_rejected():
 
 
 def test_serial_config_builds_an_rtu_client():
-    serial = ModbusConfig(
-        mode="serial", unit_id=1, framing="auto", serial_port="/dev/ttyUSB0", baudrate=19200, restore_unit_id=True
-    )
+    serial = ModbusConfig(mode="serial", unit_id=1, framing="auto", serial_port="/dev/ttyUSB0", baudrate=19200)
     assert build_client(serial, M366)._framing is Framing.RTU
 
 
@@ -99,7 +97,6 @@ def test_the_example_config_starts(tmp_path):
     from app.config import load_config
 
     config = load_config("config.yaml.example")
-    assert config.modbus.restore_unit_id is False
     assert build_client(config.modbus, M366) is not None
 
 

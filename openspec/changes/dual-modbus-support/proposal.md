@@ -2,16 +2,16 @@
 
 ## Why
 
-The reference setup's wifi gateway (USR-WIFI232-610) is an unreliable link: replies lose their first byte and many arrive bit-shifted (`docs/design-decisions.md`). A USB-to-RS485 adapter on the host removes the gateway from the path. The controller therefore needs to talk to a serial RTU device directly, as well as to a TCP gateway.
+A USB-to-RS485 adapter on the host removes the network gateway from the path. The controller therefore needs to talk to a serial RTU device directly, as well as to a TCP gateway.
 
 **This change can reach the pump.** The controller's poll loop sends read requests over either connection, and the serial connection is a new path to the bus. It widens no write allowlist and marks no profile verified: writes stay refused while a profile is unverified.
 
 ## What Changes
 
-- Config section `gateway` becomes `modbus` with `mode: tcp|serial`. A configuration that still has `gateway:` and no `modbus:` is read as TCP with the old defaults (port 4196, no unit-id restoration).
-- Serial parameters: `serial_port`, `baudrate`, `parity`, `bytesize`, `stopbits`. `timeout` and `restore_unit_id` apply to both modes.
+- Config section `gateway` becomes `modbus` with `mode: tcp|serial`. A configuration that still has `gateway:` and no `modbus:` is read as TCP with the old default port 4196.
+- Serial parameters: `serial_port`, `baudrate`, `parity`, `bytesize`, `stopbits`. `timeout` applies to both modes.
 - `ModbusClient` selects a TCP or serial connector. A serial client always uses RTU framing, so its stale-stream handling and unconfirmed-reply marking are the RTU ones.
-- `open_serial_client()` in `app/modbus/readonly_link.py`, with retries and reconnection off. The unit-id restorer is attached through `trace_packet`.
+- `open_serial_client()` in `app/modbus/readonly_link.py`, with retries and reconnection off.
 - `pymodbus[serial]` replaces `pymodbus` as the dependency, so `pyserial` is installed.
 - `docker-compose.serial.yml`: an optional override that passes the adapter into the container.
 - `bin/serial-bridge.sh`: a manually run socat relay from a USB RS485 adapter to a TCP port (default 9600 8N1, port 502), for clients that speak RTU over TCP, such as the probe with `--framing rtu`. No Docker.

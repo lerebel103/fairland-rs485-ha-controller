@@ -27,7 +27,6 @@ def config() -> Config:
             port=4196,
             unit_id=1,
             framing="TCP",
-            restore_unit_id=False,
             timeout=3,
         ),
         board_profile_key="mwh366",

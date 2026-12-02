@@ -13,25 +13,6 @@ These protect real hardware and override convenience.
 3. **Bus rules.** The selected board's read shapes and allowed first addresses (`mwh298`: 48 bits or exactly 3 registers; `mwh366`: 48 bits or up to 8 registers), at least 60 ms apart, one master. Details in `docs/modbus-map.md` and `docs/boards/<key>.md`. The one exception: the read-only probe's `--extended` flag, which exists for `mwh298` only.
 4. **Live hardware needs permission.** Any command that reaches the real pump or gateway, even read-only, needs the user's go-ahead in that session. Follow `.claude/skills/live-probe/SKILL.md`.
 
-## Reference setup: USR-WIFI232-610 gateway limitation
-
-The reference setup uses a **USR-WIFI232-610 transparent gateway** (port 502) which has a known limitation documented in `docs/design-decisions.md`:
-
-**Issue:** The gateway loses the first byte (unit ID) of every Modbus reply, causing `ModbusClient.poll()` to timeout on all blocks.
-
-**Current workarounds:**
-- **Probe:** Use `--framing rtu --restore-unit-id` flags (probe restores unit ID for display only)
-- **Controller:** NOT YET IMPLEMENTED — the controller cannot currently read from this gateway
-
-**Solutions (pick one):**
-1. **Fix gateway hardware:** Check bus bias (measure idle voltage A-to-B at header) or gateway turnaround timing
-2. **Replace gateway:** Use a Modbus TCP to RTU converter (e.g., Waveshare) instead of transparent gateway
-3. **Implement unit ID restoration in ModbusClient:** Requires new OpenSpec change and PR
-
-**Citation:** `docs/design-decisions.md` → "RTU over TCP for transparent gateways" and "Note, not blocking"
-
-**Until resolved:** Live testing against the reference gateway is not possible. Unit tests with mocked hardware pass and validate the implementation.
-
 ## Git
 
 - Never commit, push, tag or open a PR without explicit permission.

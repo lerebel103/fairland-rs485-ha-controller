@@ -40,7 +40,6 @@ def build_client(modbus: ModbusConfig, board_profile: BoardProfile) -> ModbusCli
             port=modbus.port or 502,
             unit_id=modbus.unit_id,
             framing=framing,
-            restore_unit_id=modbus.restore_unit_id,
             timeout=modbus.timeout,
         )
     if modbus.mode == "serial":
@@ -54,7 +53,6 @@ def build_client(modbus: ModbusConfig, board_profile: BoardProfile) -> ModbusCli
             stopbits=modbus.stopbits,
             unit_id=modbus.unit_id,
             framing=Framing.RTU,  # always RTU for serial
-            restore_unit_id=modbus.restore_unit_id,
             timeout=modbus.timeout,
         )
     raise ValueError(f"Unknown modbus mode: {modbus.mode}")

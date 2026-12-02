@@ -91,4 +91,3 @@ Task 9 (verify tests) can run anytime after task 1.
 - **State snapshots:** `poll_snapshot` from `app_state.poll_snapshot` after each poll
 - **Decoding:** Use board profile methods/attributes to decode register values to human-readable form
 - **Error messages:** Catch all Exception types, log with traceback on ERROR level
-- **Gateway limitation:** If all polls timeout, that's the known USR-WIFI232-610 issue (documented); demo should still run and log the timeouts clearly

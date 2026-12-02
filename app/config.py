@@ -49,7 +49,6 @@ class ModbusConfig:
     mode: str  # "tcp" or "serial"
     unit_id: int
     framing: str
-    restore_unit_id: bool = False
     # TCP gateway fields
     host: str | None = None
     port: int | None = None
@@ -191,7 +190,7 @@ def load_config(path: str | None = None) -> Config:
 
     # Extract modbus section (TCP gateway or serial device). A configuration written before the
     # `modbus` section existed has a `gateway` section: read it as TCP with its old defaults
-    # (port 4196, no unit id restoration).
+    # (port 4196).
     legacy = "modbus" not in raw and "gateway" in raw
     section = "gateway" if legacy else "modbus"
     modbus_dict = raw.get(section) or {}
@@ -213,18 +212,6 @@ def load_config(path: str | None = None) -> Config:
 
     modbus_framing = modbus_dict.get("framing", Framing.AUTO)
     _validate_framing(modbus_framing, f"{section}.framing")
-
-    # Restoring the unit id needs RTU frames, so it is on by default only where those are certain:
-    # serial, or TCP with explicit RTU_OVER_TCP framing. A legacy `gateway` section never had it.
-    restore_default = modbus_mode == "serial" or (modbus_framing == Framing.RTU_OVER_TCP and not legacy)
-    modbus_restore_unit_id = modbus_dict.get("restore_unit_id", restore_default)
-    if not isinstance(modbus_restore_unit_id, bool):
-        raise ConfigError(f"{section}.restore_unit_id: must be a boolean, got {modbus_restore_unit_id!r}")
-    if modbus_mode == "tcp" and modbus_restore_unit_id and modbus_framing != Framing.RTU_OVER_TCP:
-        raise ConfigError(
-            f"{section}.restore_unit_id: needs framing RTU_OVER_TCP (framing is {modbus_framing!r}); "
-            "set restore_unit_id to false or framing to RTU_OVER_TCP"
-        )
 
     modbus_timeout = _parse_timeout(modbus_dict.get("timeout", 3.0), f"{section}.timeout")
 
@@ -296,7 +283,6 @@ def load_config(path: str | None = None) -> Config:
         mode=modbus_mode,
         unit_id=modbus_unit_id,
         framing=modbus_framing,
-        restore_unit_id=modbus_restore_unit_id,
         host=modbus_host,
         port=modbus_port,
         serial_port=modbus_serial_port,
@@ -402,7 +388,6 @@ def merge_config_update(old: Config, update_dict: dict[str, Any]) -> Config:
             "mode": old.modbus.mode,
             "unit_id": old.modbus.unit_id,
             "framing": old.modbus.framing,
-            "restore_unit_id": old.modbus.restore_unit_id,
             "timeout": old.modbus.timeout,
         },
         "board": {

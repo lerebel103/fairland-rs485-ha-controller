@@ -37,7 +37,6 @@ from app.modbus.readonly_link import (
     open_client,
     open_serial_client,
 )
-from app.modbus.rtu_repair import UnitIdRestorer
 
 BACKOFF_START_S = 1.0
 BACKOFF_MAX_S = 60.0
@@ -107,7 +106,6 @@ class ModbusClient:
         unit_id: int | None = None,
         framing: Framing = Framing.TCP,
         timeout: float = DEFAULT_TIMEOUT_S,
-        restore_unit_id: bool = False,
         connector: Connector | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         monotonic: Callable[[], float] = time.monotonic,
@@ -122,26 +120,17 @@ class ModbusClient:
         # handling must apply whatever framing the caller passed.
         self._framing = Framing.RTU if serial_port else framing
 
-        # Set up the connector with optional unit ID restorer for transparent gateways
+        # Set up the connector
         if connector is not None:
             self._connector: Connector = connector
         else:
             # Determine if we're using TCP or serial
             if serial_port:
                 # Serial RTU mode
-                serial_restorer = UnitIdRestorer() if restore_unit_id else None
-                self._connector = lambda: open_serial_client(
-                    serial_port, baudrate, parity, bytesize, stopbits, timeout, trace_packet=serial_restorer
-                )
+                self._connector = lambda: open_serial_client(serial_port, baudrate, parity, bytesize, stopbits, timeout)
             else:
                 # TCP mode
-                if restore_unit_id:
-                    if framing != Framing.RTU:
-                        raise ValueError("restore_unit_id requires framing=RTU")
-                    restorer = UnitIdRestorer()
-                    self._connector = lambda: open_client(host, port, timeout, framing, trace_packet=restorer)
-                else:
-                    self._connector = lambda: open_client(host, port, timeout, framing)
+                self._connector = lambda: open_client(host, port, timeout, framing)
 
         self._sleep = sleep
         self._monotonic = monotonic

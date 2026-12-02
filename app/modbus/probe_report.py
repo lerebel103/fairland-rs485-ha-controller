@@ -11,7 +11,7 @@ from app.modbus.model import BIT_TABLES, BoardProfile, Codec, Register, Table, T
 from app.modbus.probe import ProbeRun, RunEnd
 from app.modbus.readonly_link import BlockResult, FailReason, Outcome
 
-TRANSCRIPT_FORMAT_VERSION = 2
+TRANSCRIPT_FORMAT_VERSION = 3
 
 _RUN_END_TEXT = {
     RunEnd.COMPLETE: "complete",
@@ -100,14 +100,7 @@ def _block_label(result: BlockResult) -> str:
     where = f"{spec.table.value} {spec.start}-{spec.start + spec.count - 1}"
     match result.outcome:
         case Outcome.OK:
-            marks = [
-                m
-                for m, on in (
-                    ("repaired: unit id byte restored", result.repaired),
-                    ("unconfirmed: follows a timeout", result.unconfirmed),
-                )
-                if on
-            ]
+            marks = [m for m, on in (("unconfirmed: follows a timeout", result.unconfirmed),) if on]
             return f"[ok, {', '.join(marks)}] {where}" if marks else f"[ok] {where}"
         case Outcome.REFUSED:
             return f"[refused: exception 0x{result.exception_code:02X}] {where}"
@@ -258,8 +251,6 @@ def render_report(run: ProbeRun, profile: BoardProfile) -> str:
     out.append(f"standard: {_counts(standard)}")
     if run.extended:
         out.append(f"extended: {_counts(extended)}")
-    if repaired := sum(1 for r in run.results if r.repaired):
-        out.append(f"repaired: {repaired} block(s) had their lost unit id byte restored; the link is marginal")
     if unconfirmed := sum(1 for r in run.results if r.unconfirmed):
         out.append(
             f"unconfirmed: {unconfirmed} block(s) followed a timeout; with RTU framing their values may "
@@ -290,7 +281,6 @@ def build_transcript(run: ProbeRun, *, port: int, unit_id: int, timeout_s: float
                 "outcome": r.outcome.value,
                 "reason": r.reason.value if r.reason else None,
                 "exception_code": r.exception_code,
-                "repaired": r.repaired,
                 "unconfirmed": r.unconfirmed,
                 "values": list(r.values) if r.outcome is Outcome.OK and r.values is not None else None,
             }

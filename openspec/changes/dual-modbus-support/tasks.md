@@ -6,16 +6,16 @@ Each task leaves `make check` green. Scenarios refer to `specs/modbus-connection
    - Scenarios: 1.1 to 1.4, 4.1, 4.2
    - Files: `app/config.py`, `tests/unit/test_config.py`
    - Verify: `uv run pytest tests/unit/test_config.py`
-2. - [x] Legacy `gateway` section and `restore_unit_id` default
-   - Scenarios: 2.1 to 2.3, 3.1, 3.2
+2. - [x] Legacy `gateway` section
+   - Scenarios: 2.1 to 2.3
    - Files: `app/config.py`, `config.yaml.example`, `tests/unit/test_config.py`, `tests/unit/test_main.py`
    - Verify: `uv run pytest tests/unit/test_config.py tests/unit/test_main.py`
 3. - [x] Runtime merge keeps connection settings
-   - Scenarios: 5.1, 5.2
+   - Scenarios: 5.1
    - Files: `app/config.py`, `tests/unit/test_config.py`
    - Verify: `uv run pytest tests/unit/test_config.py -k merge`
 4. - [x] Serial connector, RTU framing and restorer
-   - Scenarios: 1.5, 3.3
+   - Scenarios: 1.5
    - Files: `app/modbus/readonly_link.py`, `app/modbus/client.py`, `pyproject.toml`, `uv.lock`, `tests/unit/test_readonly_link.py`, `tests/unit/test_client.py`
    - Verify: `uv run pytest tests/unit/test_readonly_link.py tests/unit/test_client.py`
 5. - [x] Entry point: config errors, profile-based decoding, interval, final counters

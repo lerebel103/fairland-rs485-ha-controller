@@ -182,7 +182,6 @@ None. The poll loop implementation is complete and all tests pass. This demo onl
 ## Notes
 
 - **Temporary code:** All `main_demo.py` and its logging are marked "TO BE REMOVED once the next iteration of the plan is implemented" (Home Assistant integration)
-- **Gateway limitation known:** If the gateway times out on all polls, that's the known USR-WIFI232-610 hardware issue (unit ID byte loss) documented in `docs/design-decisions.md` and `AGENTS.md`
 - **Config validation:** Reuse the existing `Config` class from `app/config.py` (already validates all fields)
 - **No MQTT:** Demo does NOT connect to Home Assistant or publish MQTT; it only logs to stdout/stderr
 - **Signal handling:** Use `signal.signal()` for SIGINT/SIGTERM cleanup

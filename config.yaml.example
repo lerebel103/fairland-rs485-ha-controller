@@ -17,9 +17,6 @@ modbus:
   unit_id: 1                     # optional, default 1 (range 1-247)
   framing: "auto"                # optional, one of: auto, RTU_OVER_TCP, TCP
   timeout: 3.0                   # optional, default 3.0 (seconds, above zero)
-  restore_unit_id: false         # optional. Default: true for framing RTU_OVER_TCP, otherwise false.
-                                 # Repairs replies from a transparent gateway that drops the unit ID
-                                 # byte. Needs framing RTU_OVER_TCP: true with auto or TCP is rejected.
 
   # ===== Serial RTU Mode (alternative to TCP) =====
   # For use with direct USB RS485 adapter connected to heat pump.
@@ -33,7 +30,6 @@ modbus:
   #parity: "N"                   # optional, one of: N (none), E (even), O (odd), default N
   #bytesize: 8                   # optional, one of: 7, 8, default 8
   #stopbits: 1                   # optional, one of: 1, 2, default 1
-  #restore_unit_id: true         # optional, default true for serial (repairs a dropped unit ID byte)
 
 # Heat pump board profile
 board:
