@@ -35,13 +35,15 @@ Only user-configurable fields that do not affect startup topology are updatable:
 
 | Field | Type | Range | Note |
 |---|---|---|---|
-| `control.poll_interval_s` | float | > 0 | Polling frequency in seconds |
+| `control.poll_interval_s` | int | 1 to 30 (default 5) | Polling frequency in seconds |
 | `control.heating_target_c` | float | board-dependent | Heating setpoint in °C |
 | `control.cooling_target_c` | float | board-dependent | Cooling setpoint in °C |
+| `gateway_host` (`modbus.host`) | str | non-empty, TCP mode only | Gateway address; the client switches to it live |
+| `gateway_port` (`modbus.port`) | int | 1 to 65535, TCP mode only | Gateway port; the client switches to it live |
 
 Non-updatable (require restart):
 - `broker.*`: connection to MQTT would need re-establishment
-- `gateway.*`: connection to Modbus gateway would need re-establishment
+- `modbus.unit_id`, `modbus.framing`, `modbus.timeout` and every serial field
 - `board.profile`: register map is loaded at startup
 
 ## Update Message Format
@@ -85,7 +87,8 @@ Updates are sent as a JSON object containing only the fields to change. Fields n
 
 Updates are validated using the same rules as startup config loading:
 
-- `poll_interval_s` must be a positive number
+- `poll_interval_s` must be an integer from 1 to 30
+- `gateway_host` and `gateway_port` are rejected in serial mode
 - Temperature setpoints must be within the board's allowed range
 - Out-of-range values raise `ConfigError`
 
@@ -114,7 +117,7 @@ except ConfigError:
 
 ## Persistence and Durability
 
-Changes are persisted to `config.yaml` after a 5-second quiet period. The write includes only the persistent fields: `control.poll_interval_s`, `control.heating_target_c`, `control.cooling_target_c`.
+Changes are persisted to `config.yaml` after a 5-second quiet period. The write includes only the persistent fields: `control.poll_interval_s`, `control.heating_target_c`, `control.cooling_target_c` and, in TCP mode, `host` and `port` of the `modbus` section (or of the `gateway` section in a file that has no `modbus` section).
 
 **Timing**:
 - Change received at `t=0`

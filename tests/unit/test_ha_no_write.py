@@ -1,0 +1,252 @@
+"""The Home Assistant side cannot write to the pump (spec P10.1, P10.2). No network, no hardware.
+
+P10.1: a gateway fake that records and rejects every use except `reconnect` is handed to the
+settings handler, and random MQTT messages are fed to the bridge's incoming-message path.
+The bridge logs and swallows handler exceptions, so the fake records each forbidden use in a
+list that the test asserts empty; raising inside the fake alone would not be seen.
+
+P10.2: an AST scan of `app/ha/`. Allowed from `app.modbus`:
+- `from app.modbus.model import ...` of pure types only (Register, BoardProfile, Fault, Table,
+  Codec, Evidence, Verification), or any name inside an `if TYPE_CHECKING:` block;
+Forbidden everywhere in `app/ha/`:
+- any `pymodbus` import, any other `app.modbus` module (codec, readonly_link, ...),
+- the names `encode` and `WRITE_FUNCTION_CODE` (import, name or attribute use),
+  `<...>.codec.encode`, and any call to a function or method named `write_*`.
+A plain `str.encode()` is not Modbus and is not flagged.
+"""
+
+from __future__ import annotations
+
+import ast
+import asyncio
+import logging
+from pathlib import Path
+from typing import Any
+
+import pytest
+from hypothesis import HealthCheck, given, settings
+from hypothesis import strategies as st
+
+from app.ha import topics
+from app.ha.bridge import BrokerConfig, HaBridge
+from app.ha.settings import SettingsHandler
+from app.log_throttle import LogThrottle
+from app.modbus.boards.mwh366 import PROFILE
+from tests.unit.fakes import FakeIncoming, FakeMqtt, FakeSettings
+
+NODE = "pool_heat_pump"
+KEYS = ("gateway_host", "gateway_port", "poll_interval")
+COMMANDS = [topics.setting_command(NODE, k) for k in KEYS]
+REAL_TOPICS = [*COMMANDS, topics.HA_STATUS_TOPIC, *(topics.setting_state(NODE, k) for k in KEYS)]
+APP_HA = Path(__file__).resolve().parents[2] / "app" / "ha"
+
+
+class StrictGateway:
+    """Allows `reconnect(host, port)` only. Anything else is recorded and raises AssertionError."""
+
+    def __init__(self) -> None:
+        self.reconnects: list[tuple[Any, Any]] = []
+        self.forbidden: list[str] = []
+
+    async def reconnect(self, host: str, port: int) -> None:
+        self.reconnects.append((host, port))
+
+    def __getattr__(self, name: str) -> Any:
+        self.forbidden.append(name)
+        raise AssertionError(f"the HA side touched the gateway member: {name}")
+
+
+async def _no_sleep(_seconds: float) -> None:
+    await asyncio.sleep(0)
+
+
+async def _drive(messages: list[FakeIncoming]) -> tuple[StrictGateway, FakeMqtt]:
+    gateway = StrictGateway()
+    mqtt = FakeMqtt()
+    app_settings = FakeSettings(gateway_host="gw.local")
+    throttle = LogThrottle(logging.getLogger("test.no_write"))
+    handler = SettingsHandler(app_settings, gateway, NODE, throttle=throttle, sleep=_no_sleep)  # type: ignore[arg-type]
+    bridge = HaBridge(
+        PROFILE,
+        NODE,
+        "0.0.0",
+        BrokerConfig("broker.local", 1883, None, None),
+        mqtt,
+        handler,
+        app_settings,
+        throttle=throttle,
+        sleep=_no_sleep,
+        rng=lambda: 0.0,
+    )
+    for message in messages:
+        await bridge._on_message(mqtt, message)
+    for _ in range(20):  # let the debounced reconnect task run
+        await asyncio.sleep(0)
+    await handler.aclose()
+    return gateway, mqtt
+
+
+def _check(gateway: StrictGateway) -> None:
+    assert gateway.forbidden == []
+    for host, port in gateway.reconnects:
+        assert isinstance(host, str)
+        assert isinstance(port, int)
+        assert not isinstance(port, bool)
+
+
+topic_st = st.one_of(st.sampled_from(REAL_TOPICS), st.text(max_size=60), st.text(alphabet="/#+$a_b", max_size=30))
+payload_st = st.one_of(
+    st.binary(max_size=40),
+    st.sampled_from([b"online", b"offline", b"", b"4196", b"1", b"30", b"31", b"0", b"gw2.local", b"\xff\xfe"]),
+    st.text(max_size=20).map(str.encode),
+)
+message_st = st.builds(FakeIncoming, topic_st, payload_st, st.booleans())
+
+
+@settings(max_examples=200, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@given(st.lists(message_st, max_size=8))
+def test_random_messages_cause_no_modbus_request(messages: list[FakeIncoming]) -> None:
+    """P10.1: whatever arrives, the gateway sees at most `reconnect(host, port)`."""
+    gateway, _ = asyncio.run(_drive(messages))
+    _check(gateway)
+
+
+@settings(max_examples=100, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@given(
+    st.lists(
+        st.builds(
+            FakeIncoming,
+            st.sampled_from(COMMANDS),
+            st.one_of(
+                st.integers(-10, 70000).map(lambda n: str(n).encode()),
+                st.from_regex(r"[a-z0-9.\-]{1,20}", fullmatch=True).map(str.encode),
+                st.binary(max_size=20),
+            ),
+            st.booleans(),
+        ),
+        max_size=8,
+    )
+)
+def test_valid_and_invalid_setting_commands_cause_no_modbus_request(messages: list[FakeIncoming]) -> None:
+    """P10.1: setting commands, valid or not, retained or not, reach only `reconnect`."""
+    gateway, _ = asyncio.run(_drive(messages))
+    _check(gateway)
+
+
+def test_valid_commands_do_reach_reconnect_only() -> None:
+    """Sanity: a valid host and port command does trigger `reconnect`, and nothing else."""
+    messages = [
+        FakeIncoming(topics.setting_command(NODE, "gateway_host"), b"other.local"),
+        FakeIncoming(topics.setting_command(NODE, "gateway_port"), b"5000"),
+    ]
+    gateway, _ = asyncio.run(_drive(messages))
+    assert gateway.forbidden == []
+    assert gateway.reconnects == [("other.local", 5000)]
+
+
+def test_strict_gateway_records_other_use() -> None:
+    gateway = StrictGateway()
+    with pytest.raises(AssertionError):
+        gateway.write_coil  # noqa: B018
+    assert gateway.forbidden == ["write_coil"]
+
+
+# --- P10.2: imports and use, by AST ------------------------------------------------------------
+
+PURE_TYPES = {"Register", "BoardProfile", "Fault", "Table", "Codec", "Evidence", "Verification"}
+FORBIDDEN_NAMES = {"encode", "WRITE_FUNCTION_CODE"}
+
+
+def _is_type_checking(test: ast.expr) -> bool:
+    return (isinstance(test, ast.Name) and test.id == "TYPE_CHECKING") or (
+        isinstance(test, ast.Attribute) and test.attr == "TYPE_CHECKING"
+    )
+
+
+def _violations(tree: ast.Module) -> list[str]:
+    found: list[str] = []
+    type_checking: set[int] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.If) and _is_type_checking(node.test):
+            type_checking.update(id(n) for stmt in node.body for n in ast.walk(stmt))
+
+    for node in ast.walk(tree):
+        line = getattr(node, "lineno", 0)
+        guarded = id(node) in type_checking
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                if alias.name.split(".")[0] == "pymodbus":
+                    found.append(f"{line}: import {alias.name}")
+                elif alias.name.startswith("app.modbus") and not guarded:
+                    found.append(f"{line}: import {alias.name}")
+        elif isinstance(node, ast.ImportFrom):
+            module = node.module or ""
+            names = {a.name for a in node.names}
+            if module.split(".")[0] == "pymodbus":
+                found.append(f"{line}: from {module} import ...")
+            if names & FORBIDDEN_NAMES:
+                found.append(f"{line}: imports {sorted(names & FORBIDDEN_NAMES)} from {module}")
+            if module.startswith("app.modbus") and not guarded:
+                if module != "app.modbus.model" or not names <= PURE_TYPES:
+                    found.append(f"{line}: from {module} import {sorted(names)}")
+        elif isinstance(node, ast.Name) and node.id in FORBIDDEN_NAMES:
+            found.append(f"{line}: name {node.id}")
+        elif isinstance(node, ast.Attribute):
+            if node.attr == "WRITE_FUNCTION_CODE":
+                found.append(f"{line}: attribute {node.attr}")
+            if node.attr == "encode":
+                owner = node.value
+                owner_name = owner.id if isinstance(owner, ast.Name) else getattr(owner, "attr", "")
+                if owner_name in {"codec", "model", "modbus"}:
+                    found.append(f"{line}: {owner_name}.encode")
+            if node.attr.startswith("write_"):
+                found.append(f"{line}: attribute {node.attr}")
+        elif isinstance(node, ast.Call):
+            func = node.func
+            called = func.id if isinstance(func, ast.Name) else getattr(func, "attr", "")
+            if called.startswith("write_"):
+                found.append(f"{line}: call {called}")
+    return found
+
+
+def test_app_ha_has_python_files() -> None:
+    assert len(list(APP_HA.glob("*.py"))) >= 5
+
+
+@pytest.mark.parametrize("path", sorted(APP_HA.rglob("*.py")), ids=lambda p: p.name)
+def test_app_ha_imports_nothing_that_writes(path: Path) -> None:
+    """P10.2: no Modbus encode, write function code or pymodbus in `app/ha/`."""
+    violations = _violations(ast.parse(path.read_text(), filename=str(path)))
+    assert violations == []
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from app.modbus.codec import encode",
+        "from app.modbus.codec import decode",
+        "import app.modbus.codec",
+        "from pymodbus.client import AsyncModbusTcpClient",
+        "import pymodbus",
+        "from app.modbus.model import WRITE_FUNCTION_CODE",
+        "from app.modbus.model import BoardProfile, build",
+        "from app.modbus import codec\ncodec.encode(p, 'k', 1)",
+        "client.write_coil(0, True)",
+        "write_register(1)",
+        "from app.modbus.readonly_link import ReadonlyLink",
+    ],
+)
+def test_scanner_flags_forbidden_code(source: str) -> None:
+    assert _violations(ast.parse(source)) != []
+
+
+@pytest.mark.parametrize(
+    "source",
+    [
+        "from app.modbus.model import BoardProfile, Register, Fault, Table, Codec, Verification",
+        "from typing import TYPE_CHECKING\nif TYPE_CHECKING:\n    from app.modbus.codec import Anything",
+        "payload = 'x'.encode()",
+    ],
+)
+def test_scanner_allows_pure_types(source: str) -> None:
+    assert _violations(ast.parse(source)) == []

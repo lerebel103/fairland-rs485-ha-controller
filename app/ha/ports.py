@@ -1,0 +1,35 @@
+"""What the Home Assistant side consumes from the poll loop, settings store and gateway."""
+
+from __future__ import annotations
+
+from collections.abc import Mapping
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Protocol
+
+from app.modbus.model import Fault
+
+
+@dataclass(frozen=True, slots=True)
+class PollSnapshot:
+    taken_at: datetime  # UTC, tz-aware
+    duration_s: float
+    blocks_ok: int
+    blocks_failed: int
+    values: Mapping[str, float | int | bool]  # decoded, only keys read this pass
+    active_faults: tuple[Fault, ...]  # from decode_faults
+    faults_read: bool  # fault block read this pass
+
+
+class SettingsPort(Protocol):
+    gateway_host: str | None
+    gateway_port: int
+    poll_interval_s: int
+
+    def update(self, **changes: str | int) -> None:
+        """Schedule debounced persistence."""
+        ...
+
+
+class GatewayPort(Protocol):
+    async def reconnect(self, host: str, port: int) -> None: ...

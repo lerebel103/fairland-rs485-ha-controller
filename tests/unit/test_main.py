@@ -10,10 +10,19 @@ import yaml
 
 from app import main as app_main
 from app.config import ModbusConfig
-from app.main import build_client, describe_value, main, main_async
+from app.main import (
+    ConfigSettings,
+    TimedClient,
+    adapt_snapshot,
+    build_client,
+    failed_pass,
+    main,
+    main_async,
+)
 from app.modbus.boards import mwh298, mwh366
 from app.modbus.client import PollSnapshot
-from app.modbus.readonly_link import Framing
+from app.modbus.model import Table
+from app.modbus.readonly_link import BlockResult, BlockSpec, Framing, Outcome
 from app.version import __version__
 
 M366, M298 = mwh366.PROFILE, mwh298.PROFILE
@@ -30,17 +39,19 @@ def test_missing_config_exits_non_zero():
     assert main(["--config", "missing.yaml"]) == 1
 
 
-def write_config(tmp_path, modbus=None, poll_interval_s=0.01):
+def write_config(tmp_path, modbus=None, poll_interval_s=None, board=None, broker=None, device_id=None):
     path = tmp_path / "config.yaml"
-    path.write_text(
-        yaml.dump(
-            {
-                "broker": {"host": "broker.local"},
-                "modbus": modbus or {"mode": "tcp", "host": "gw.local", "framing": "auto"},
-                "control": {"poll_interval_s": poll_interval_s},
-            }
-        )
-    )
+    data = {
+        "broker": broker or {"host": "broker.local"},
+        "modbus": modbus or {"mode": "tcp", "host": "gw.local", "framing": "auto"},
+    }
+    if poll_interval_s is not None:
+        data["control"] = {"poll_interval_s": poll_interval_s}
+    if board is not None:
+        data["board"] = {"profile": board}
+    if device_id is not None:
+        data["device_id"] = device_id
+    path.write_text(yaml.dump(data))
     return str(path)
 
 
@@ -100,96 +111,260 @@ def test_the_example_config_starts(tmp_path):
     assert build_client(config.modbus, M366) is not None
 
 
-# ---- describe_value ---------------------------------------------------------------------------
+# ---- adapters ---------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize(
-    ("profile", "key", "raw", "expected"),
-    [
-        (M366, "operating_mode", 0, "auto"),
-        (M366, "operating_mode", 2, "cooling"),
-        (M366, "power_mode", 3, "turbo"),
-        (M298, "power_mode", 1, "silence"),
-        (M366, "power_mode", 9, "unknown(9)"),
-        (M366, "target_temp_heating", 116, "28.0 °C"),
-        (M366, "power", True, "ON"),
-        (M366, "power", False, "OFF"),
-        (M366, "not_a_register", 5, "5"),
-    ],
-)
-def test_describe_value_uses_the_selected_profile(profile, key, raw, expected):
-    assert describe_value(profile, key, raw) == expected
+D, H = Table.DISCRETE_INPUT, Table.HOLDING
+
+
+def ok_block(table, start, values):
+    return BlockResult(BlockSpec(table, start, len(values)), Outcome.OK, values=tuple(values))
+
+
+def failed_block(table, start, count):
+    return BlockResult(BlockSpec(table, start, count), Outcome.FAILED)
+
+
+def client_snapshot(blocks, values):
+    return PollSnapshot(values=values, blocks=tuple(blocks), taken_at=NOW, complete=True)
+
+
+NOW = datetime(2026, 12, 2, 12, 0, tzinfo=UTC)
+
+
+def test_adapted_snapshot_decodes_values_and_counts_blocks():
+    snap = client_snapshot(
+        [ok_block(H, 0, [1, 2, 3]), failed_block(H, 3, 3)],
+        {"target_temp_heating": 116, "operating_mode": 2, "power": True, "not_a_register": 9},
+    )
+    adapted = adapt_snapshot(M366, snap, 1.25)
+    assert adapted.values == {"target_temp_heating": 28.0, "operating_mode": 2, "power": True}
+    assert (adapted.blocks_ok, adapted.blocks_failed, adapted.duration_s, adapted.taken_at) == (1, 1, 1.25, NOW)
+    assert adapted.faults_read is False and adapted.active_faults == ()
+
+
+def test_adapted_snapshot_decodes_the_fault_block():
+    address = next(iter(M366.faults))
+    bits = [0] * 48
+    bits[address - M366.fault_block_start] = 1
+    adapted = adapt_snapshot(M366, client_snapshot([ok_block(D, M366.fault_block_start, bits)], {}), 0.1)
+    assert adapted.faults_read is True
+    assert [f.address for f in adapted.active_faults] == [address]
+
+
+def test_a_failed_or_unconfirmed_fault_block_is_not_read():
+    start = M366.fault_block_start
+    failed = adapt_snapshot(M366, client_snapshot([failed_block(D, start, 48)], {}), 0.1)
+    unconfirmed = BlockResult(BlockSpec(D, start, 48), Outcome.OK, values=(0,) * 48, unconfirmed=True)
+    other = adapt_snapshot(M366, client_snapshot([unconfirmed], {}), 0.1)
+    assert failed.faults_read is False and other.faults_read is False
+
+
+def test_a_pass_that_raised_counts_every_block_as_failed():
+    adapted = failed_pass(M366, 0.5)
+    assert (adapted.blocks_ok, adapted.blocks_failed) == (0, len(M366.poll_blocks))
+    assert adapted.values == {} and adapted.faults_read is False and adapted.taken_at.tzinfo is not None
+
+
+async def test_timed_client_records_the_poll_duration_and_delegates():
+    ticks = iter([10.0, 12.5])
+
+    class Inner:
+        connected = True
+
+        async def poll(self):
+            return "snapshot"
+
+    timed = TimedClient(Inner(), monotonic=lambda: next(ticks))
+    assert await timed.poll() == "snapshot"
+    assert timed.last_poll_duration_s == 2.5
+    assert timed.connected is True
+
+
+class FakePersistence:
+    def __init__(self):
+        self.saved = []
+
+    def queue_save(self, config):
+        self.saved.append(config)
+
+
+def seeded_updater(tmp_path, **kw):
+    from app.config import ConfigUpdater, load_config
+
+    updater = ConfigUpdater()
+    updater.update_config(load_config(write_config(tmp_path, **kw)))
+    return updater
+
+
+def test_settings_port_reads_the_current_config(tmp_path):
+    settings = ConfigSettings(seeded_updater(tmp_path), FakePersistence())
+    assert (settings.gateway_host, settings.gateway_port, settings.poll_interval_s) == ("gw.local", 502, 5)
+
+
+def test_settings_update_applies_and_queues_a_save(tmp_path):
+    persistence = FakePersistence()
+    updater = seeded_updater(tmp_path)
+    settings = ConfigSettings(updater, persistence)
+    settings.update(gateway_host="new-gw", gateway_port=4196, poll_interval_s=9)
+    assert (settings.gateway_host, settings.gateway_port, settings.poll_interval_s) == ("new-gw", 4196, 9)
+    assert persistence.saved == [updater.get_config()]
+
+
+def test_an_invalid_settings_update_changes_nothing(tmp_path):
+    from app.config import ConfigError
+
+    persistence = FakePersistence()
+    settings = ConfigSettings(seeded_updater(tmp_path), persistence)
+    with pytest.raises(ConfigError):
+        settings.update(poll_interval_s=99)
+    assert settings.poll_interval_s == 5 and persistence.saved == []
 
 
 # ---- run and shutdown --------------------------------------------------------------------------
 
 
 class FakeClient:
-    def __init__(self, fail=False):
+    def __init__(self, fail=False, events=None):
         self.fail = fail
         self.connected = True
         self.closed = 0
+        self.events = events if events is not None else []
+        self.reconnects = []
 
     def close(self):
         self.closed += 1
         self.connected = False
+        self.events.append("client closed")
+
+    async def reconnect(self, host, port):
+        self.reconnects.append((host, port))
 
     async def poll(self):
         if self.fail:
             raise RuntimeError("bus down")
         return PollSnapshot(
             values={"operating_mode": 0, "power_mode": 3, "target_temp_heating": 116, "power": True},
-            blocks=(),
+            blocks=(ok_block(H, 0, [1, 2, 3]),),
             taken_at=datetime.now(UTC),
             complete=True,
         )
 
 
-async def run_until_logged(tmp_path, monkeypatch, caplog, client, wanted, poll_interval_s=0.01):
-    """Run main_async with a fake client and a fast clock, send SIGINT once `wanted` is logged."""
+class FakeBridge:
+    """Stands in for `HaBridge`: records what main hands it and never touches a broker."""
+
+    instances: list = []
+    events: list = []
+
+    def __init__(self, profile, node, version, broker, connector, handler, settings):
+        self.profile, self.node, self.version, self.broker = profile, node, version, broker
+        self.handler, self.settings = handler, settings
+        self.offered = []
+        self.shutdowns = 0
+        FakeBridge.instances.append(self)
+
+    def offer(self, snapshot):
+        self.offered.append(snapshot)
+
+    async def run(self):
+        await asyncio.Event().wait()
+
+    async def shutdown(self):
+        self.shutdowns += 1
+        FakeBridge.events.append("bridge shutdown")
+
+
+async def run_controller(tmp_path, monkeypatch, client, until, **config_kw):
+    """Run main_async with a fake client, a fake bridge and a fast clock; send SIGINT once `until(bridge)`."""
     real_sleep = asyncio.sleep
     handlers = {}
+    FakeBridge.instances, FakeBridge.events = [], client.events
 
     async def fast_sleep(delay, *a):
         await real_sleep(0.001)
 
     monkeypatch.setattr(app_main, "build_client", lambda *a: client)
+    monkeypatch.setattr(app_main, "HaBridge", FakeBridge)
     monkeypatch.setattr(app_main.asyncio, "sleep", fast_sleep)
     monkeypatch.setattr(app_main.signal, "signal", lambda signum, handler: handlers.__setitem__(signum, handler))
 
     async def interrupt():
         for _ in range(2000):
             await real_sleep(0.001)
-            if handlers and wanted in caplog.text:
+            if handlers and FakeBridge.instances and until(FakeBridge.instances[0]):
                 break
         handlers[signal.SIGINT](signal.SIGINT, None)
 
-    with caplog.at_level(logging.INFO):
-        result, _ = await asyncio.gather(
-            main_async(write_config(tmp_path, poll_interval_s=poll_interval_s)), interrupt()
-        )
+    result, _ = await asyncio.gather(main_async(write_config(tmp_path, **config_kw)), interrupt())
     return result
 
 
-async def test_poll_results_are_logged_with_profile_names(tmp_path, monkeypatch, caplog):
+async def test_startup_builds_the_bridge_with_the_configured_profile_and_the_default_interval(tmp_path, monkeypatch):
+    result = await run_controller(
+        tmp_path, monkeypatch, FakeClient(), lambda b: True, board="mwh298", device_id="pool_2"
+    )
+    bridge = FakeBridge.instances[0]
+    assert result == 0
+    assert bridge.profile is M298
+    assert bridge.node == "pool_2" and bridge.version == __version__
+    assert bridge.broker.host == "broker.local"
+    assert bridge.handler.interval == 5 and bridge.settings.poll_interval_s == 5
+
+
+async def test_each_poll_reaches_the_bridge_decoded(tmp_path, monkeypatch):
     client = FakeClient()
-    result = await run_until_logged(tmp_path, monkeypatch, caplog, client, "target_temp_heating")
-    assert result == 0
+    assert await run_controller(tmp_path, monkeypatch, client, lambda b: b.offered, poll_interval_s=1) == 0
+    first = FakeBridge.instances[0].offered[0]
+    assert first.values["target_temp_heating"] == 28.0
+    assert first.values["power_mode"] == 3
+    assert first.blocks_ok == 1
+
+
+async def test_a_pass_that_raises_still_reaches_the_bridge_as_failed(tmp_path, monkeypatch):
+    client = FakeClient(fail=True)
+    assert await run_controller(tmp_path, monkeypatch, client, lambda b: b.offered) == 0
+    assert FakeBridge.instances[0].offered[0].blocks_ok == 0
+
+
+async def test_shutdown_tells_home_assistant_before_the_pump_link_is_closed(tmp_path, monkeypatch):
+    client = FakeClient()
+    assert await run_controller(tmp_path, monkeypatch, client, lambda b: b.offered) == 0
+    assert FakeBridge.instances[0].shutdowns == 1
+    assert client.events == ["bridge shutdown", "client closed"]
     assert client.closed == 1, "shutdown must release the Modbus connection"
-    assert "[POLL] operating_mode: 0 (auto)" in caplog.text
-    assert "[POLL] power_mode: 3 (turbo)" in caplog.text
-    assert "[POLL] target_temp_heating: 116 (28.0 °C)" in caplog.text
-    assert "Shutting down" in caplog.text
 
 
-async def test_a_sub_second_poll_interval_does_not_stop_the_logger(tmp_path, monkeypatch, caplog):
-    result = await run_until_logged(tmp_path, monkeypatch, caplog, FakeClient(), "[POLL] power:", poll_interval_s=0.5)
-    assert result == 0
-    assert "ZeroDivisionError" not in caplog.text
+async def test_a_gateway_change_from_home_assistant_switches_the_client_and_is_saved(tmp_path, monkeypatch):
+    client = FakeClient()
+
+    async def change(bridge):
+        topic = f"fairland/{bridge.node}/settings/gateway_host/set"
+        await bridge.handler.handle(topic, b"new-gw.local", False)
+
+    real_run = FakeBridge.run
+
+    async def run_and_change(self):
+        await change(self)
+        await real_run(self)
+
+    monkeypatch.setattr(FakeBridge, "run", run_and_change)
+    assert await run_controller(tmp_path, monkeypatch, client, lambda b: client.reconnects) == 0
+    assert client.reconnects == [("new-gw.local", 502)]
+    saved = yaml.safe_load((tmp_path / "config.yaml").read_text())
+    assert saved["modbus"]["host"] == "new-gw.local"
+
+
+async def test_a_broker_setting_that_is_not_text_stops_startup_naming_it(tmp_path, caplog):
+    path = write_config(tmp_path, broker={"host": "broker.local", "username": 5})
+    with caplog.at_level(logging.ERROR):
+        assert await main_async(path) == 1
+    assert "mqtt_username" in caplog.text
 
 
 async def test_final_error_counts_come_from_the_live_state(tmp_path, monkeypatch, caplog):
-    result = await run_until_logged(tmp_path, monkeypatch, caplog, FakeClient(fail=True), "Waiting for first poll")
+    with caplog.at_level(logging.INFO):
+        result = await run_controller(tmp_path, monkeypatch, FakeClient(fail=True), lambda b: b.offered)
     assert result == 0
     final = [r.getMessage() for r in caplog.records if "Poll loop stopped" in r.getMessage()]
     assert final and "Final errors: 0 polls" not in final[0]
@@ -205,3 +380,14 @@ def test_demo_wrapper_runs_the_controller_with_the_config(monkeypatch):
     monkeypatch.setattr(main_demo, "run_controller", lambda argv: seen.append(argv) or 0)
     assert main_demo.main("my.yaml") == 0
     assert seen == [["--config", "my.yaml"]]
+
+
+async def test_a_bridge_that_crashes_is_reported_not_silent(tmp_path, monkeypatch, caplog):
+    async def crash(self):
+        raise RuntimeError("discovery blew up")
+
+    monkeypatch.setattr(FakeBridge, "run", crash)
+    with caplog.at_level(logging.ERROR):
+        result = await run_controller(tmp_path, monkeypatch, FakeClient(), lambda b: b.offered)
+    assert result == 0
+    assert "Home Assistant bridge stopped with an error: RuntimeError: discovery blew up" in caplog.text

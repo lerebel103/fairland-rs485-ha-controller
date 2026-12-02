@@ -6,16 +6,23 @@ import contextlib
 import logging
 import signal
 import time
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Any
 
-from app.config import ConfigError, ModbusConfig, load_config
+from app.config import Config, ConfigError, ConfigUpdater, ModbusConfig, Persistence, load_config, merge_config_update
 from app.control.poll_loop import PollLoop
+from app.ha import ports as ha_ports
+from app.ha.bridge import BrokerConfigError, HaBridge, aiomqtt_connector, validate_broker
+from app.ha.settings import DEFAULT_PORT, SettingsHandler
 from app.modbus import codec
 from app.modbus.boards import get_profile
 from app.modbus.client import ModbusClient
-from app.modbus.model import BoardProfile
-from app.modbus.readonly_link import Framing
+from app.modbus.client import PollSnapshot as ClientSnapshot
+from app.modbus.faults import FAULT_BLOCK_SIZE, decode_faults
+from app.modbus.model import BoardProfile, Table
+from app.modbus.readonly_link import Framing, Outcome
 from app.state import AppState, ConnectionState, ControlSettings
 from app.version import __version__
 
@@ -58,24 +65,142 @@ def build_client(modbus: ModbusConfig, board_profile: BoardProfile) -> ModbusCli
     raise ValueError(f"Unknown modbus mode: {modbus.mode}")
 
 
-def describe_value(board_profile: BoardProfile, key: str, value: int | bool) -> str:
-    """Render a raw register value using the selected profile's names, codec and unit."""
-    try:
-        register = board_profile.register(key)
-    except KeyError:
-        return str(value)
-    names = board_profile.value_names.get(key)
-    if names is not None and not isinstance(value, bool):
-        return names.get(int(value), f"unknown({value})")
-    decoded = codec.decode(register, value)
-    if isinstance(decoded, bool):
-        return "ON" if decoded else "OFF"
-    return f"{decoded} {register.unit}".strip()
+# ---- adapters between the poll loop, the settings store and `app/ha/` ---------------------------------
+
+
+class TimedClient:
+    """Passes everything to the Modbus client and records how long the last poll took."""
+
+    def __init__(self, client: ModbusClient, monotonic: Any = time.monotonic) -> None:
+        self._client = client
+        self._monotonic = monotonic
+        self.last_poll_duration_s = 0.0
+
+    async def poll(self) -> ClientSnapshot:
+        started = self._monotonic()
+        try:
+            return await self._client.poll()
+        finally:
+            self.last_poll_duration_s = self._monotonic() - started
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._client, name)
+
+
+class ConfigSettings:
+    """`SettingsPort` over the config updater: validate, apply to the running app, queue the save."""
+
+    def __init__(self, updater: ConfigUpdater, persistence: Persistence) -> None:
+        self._updater = updater
+        self._persistence = persistence
+
+    def _config(self) -> Config:
+        config = self._updater.get_config()
+        if config is None:
+            raise RuntimeError("the config updater has no config yet")
+        return config
+
+    @property
+    def gateway_host(self) -> str | None:
+        return self._config().modbus.host
+
+    @property
+    def gateway_port(self) -> int:
+        return self._config().modbus.port or DEFAULT_PORT
+
+    @property
+    def poll_interval_s(self) -> int:
+        return self._config().control.poll_interval_s
+
+    def update(self, **changes: str | int) -> None:
+        new = merge_config_update(self._config(), dict(changes))  # raises ConfigError if invalid
+        self._updater.update_config(new)
+        self._persistence.queue_save(new)
+
+
+def _decoded_values(profile: BoardProfile, raw: Mapping[str, int | bool]) -> dict[str, float | int | bool]:
+    values: dict[str, float | int | bool] = {}
+    for key, value in raw.items():
+        try:
+            register = profile.register(key)
+        except KeyError:
+            continue
+        values[key] = codec.decode(register, value)
+    return values
+
+
+def adapt_snapshot(profile: BoardProfile, snapshot: ClientSnapshot, duration_s: float) -> ha_ports.PollSnapshot:
+    """Convert the poll loop's snapshot into the one `app/ha/` consumes."""
+    # An unconfirmed block answered, but its values were dropped: it does not count as a read
+    ok = sum(1 for block in snapshot.blocks if block.outcome is Outcome.OK and not block.unconfirmed)
+    faults_read = False
+    active: tuple = ()
+    start = profile.fault_block_start
+    if start is not None:
+        for block in snapshot.blocks:
+            spec = block.spec
+            if (
+                spec.table is Table.DISCRETE_INPUT
+                and spec.start == start
+                and block.outcome is Outcome.OK
+                and not block.unconfirmed
+                and block.values is not None
+                and len(block.values) >= FAULT_BLOCK_SIZE
+            ):
+                faults_read = True
+                active = tuple(decode_faults([bool(v) for v in block.values], profile.faults, start))
+    return ha_ports.PollSnapshot(
+        taken_at=snapshot.taken_at,
+        duration_s=duration_s,
+        blocks_ok=ok,
+        blocks_failed=len(snapshot.blocks) - ok,
+        values=_decoded_values(profile, snapshot.values),
+        active_faults=active,
+        faults_read=faults_read,
+    )
+
+
+def failed_pass(profile: BoardProfile, duration_s: float) -> ha_ports.PollSnapshot:
+    """A pass that raised before any block was read: every block counts as failed."""
+    return ha_ports.PollSnapshot(
+        taken_at=datetime.now(UTC),
+        duration_s=duration_s,
+        blocks_ok=0,
+        blocks_failed=len(profile.poll_blocks),
+        values={},
+        active_faults=(),
+        faults_read=False,
+    )
+
+
+def feed_bridge(bridge: Any, profile: BoardProfile, timed: TimedClient):
+    """The poll loop subscriber that hands each new pass to the bridge."""
+
+    def on_state_changed(old: AppState, new: AppState) -> None:
+        if new.poll_snapshot is not None and new.poll_snapshot is not old.poll_snapshot:
+            bridge.offer(adapt_snapshot(profile, new.poll_snapshot, timed.last_poll_duration_s))
+        elif new.poll_error_count > old.poll_error_count:
+            bridge.offer(failed_pass(profile, timed.last_poll_duration_s))
+
+    return on_state_changed
+
+
+def _report_if_crashed(name: str):
+    """A background task that ends with an error would otherwise fail silently."""
+
+    def report(task: asyncio.Task[None]) -> None:
+        if not task.cancelled() and (exc := task.exception()) is not None:
+            logger.error(f"The {name} stopped with an error: {type(exc).__name__}: {exc}", exc_info=exc)
+
+    return report
+
+
+# ---- run -----------------------------------------------------------------------------------------
 
 
 async def main_async(config_path: str) -> int:
     """
-    Load config, connect to heat pump, run poll loop, log all poll results.
+    Load config, connect to the heat pump, poll it and publish what it reports to Home Assistant.
 
     Args:
         config_path: Path to config.yaml
@@ -100,6 +225,16 @@ async def main_async(config_path: str) -> int:
     # Load board profile
     board_profile = get_profile(config.board_profile_key)
     logger.info(f"Board profile: {board_profile.key} ({board_profile.name})")
+    logger.info(
+        f"Home Assistant device '{config.device_id}' via MQTT broker {config.broker.host}:{config.broker.port}; "
+        f"polling every {config.control.poll_interval_s} s"
+    )
+
+    try:
+        broker = validate_broker(config.broker.host, config.broker.port, config.broker.username, config.broker.password)
+    except BrokerConfigError as e:
+        logger.error(f"Error: {e}")
+        return 1
 
     # Create Modbus client
     try:
@@ -107,6 +242,7 @@ async def main_async(config_path: str) -> int:
     except Exception as e:
         logger.error(f"Error: Failed to create Modbus client - {e}")
         return 1
+    timed = TimedClient(client)
 
     # Create app state
     app_state = AppState(
@@ -121,79 +257,36 @@ async def main_async(config_path: str) -> int:
         updated_at=datetime.now(UTC),
     )
 
-    # Create poll loop
+    # Poll loop, settings store and the Home Assistant bridge. The updater is seeded by the poll
+    # loop and tells it about runtime changes (poll interval).
+    updater = ConfigUpdater()
+    persistence = Persistence(config_path)
     poll_loop = PollLoop(
-        client=client,
+        client=timed,  # type: ignore[arg-type]
         config=config,
         state=app_state,
-        config_updater=None,
+        config_updater=updater,
         sleep_fn=asyncio.sleep,
     )
-
-    # Track previous connection state to detect changes
-    prev_connection_state = poll_loop.get_state().connection_state
-
-    async def log_poll_results() -> None:
-        """Subscribe to poll updates and log results.
-
-        TO BE REMOVED once Home Assistant integration is implemented.
-        """
-        nonlocal prev_connection_state
-
-        last_logged = time.monotonic()
-        while True:
-            await asyncio.sleep(1)  # Check state frequently
-
-            # Get current state (do NOT use stale closure variable)
-            current_state = poll_loop.get_state()
-
-            # Detect connection state changes
-            if current_state.connection_state != prev_connection_state:
-                logger.info(f"Connection: {prev_connection_state.name} → {current_state.connection_state.name}")
-                prev_connection_state = current_state.connection_state
-
-            # Every poll interval, log status (even if poll failed)
-            if time.monotonic() - last_logged >= config.control.poll_interval_s:
-                last_logged = time.monotonic()
-                if current_state.poll_snapshot is not None:
-                    snapshot = current_state.poll_snapshot
-
-                    # Log poll cycle header
-                    block_count = sum(1 for block in snapshot.blocks if block.outcome.name == "OK")
-                    logger.info(f"[POLL] Board state: {block_count} block(s) (complete: {snapshot.complete})")
-
-                    # Log each register value
-                    for key, value in sorted(snapshot.values.items()):
-                        logger.info(f"[POLL] {key}: {value} ({describe_value(board_profile, key, value)})")
-                    # Log block failures
-                    for block in snapshot.blocks:
-                        if block.outcome.name != "OK":
-                            logger.warning(
-                                f"[POLL] Block failed: {block.spec.table.name} "
-                                f"{block.spec.start}-{block.spec.start + block.spec.count - 1} "
-                                f"({block.reason.name if block.reason else 'Unknown'})"
-                            )
-
-                    # Log error counts
-                    if current_state.poll_error_count > 0 or current_state.write_error_count > 0:
-                        logger.info(
-                            f"Poll errors: {current_state.poll_error_count}, "
-                            f"Write errors: {current_state.write_error_count}"
-                        )
-                else:
-                    # No poll snapshot yet - log status
-                    logger.info(
-                        f"[POLL] Waiting for first poll result... "
-                        f"(errors: {current_state.poll_error_count} polls, {current_state.write_error_count} writes)"
-                    )
+    settings = ConfigSettings(updater, persistence)
+    settings_handler = SettingsHandler(settings, client, config.device_id)
+    bridge = HaBridge(
+        board_profile,
+        config.device_id,
+        __version__,
+        broker,
+        aiomqtt_connector,
+        settings_handler,
+        settings,
+    )
+    poll_loop.on_state_changed(feed_bridge(bridge, board_profile, timed))
 
     async def run_app() -> None:
-        """Main app coroutine with signal handling and cleanup.
-
-        TO BE REMOVED once Home Assistant integration is implemented.
-        """
+        """Main app coroutine with signal handling and cleanup."""
         loop_task = asyncio.create_task(poll_loop.run())
-        logger_task = asyncio.create_task(log_poll_results())
+        bridge_task = asyncio.create_task(bridge.run())
+        for name, task in (("poll loop", loop_task), ("Home Assistant bridge", bridge_task)):
+            task.add_done_callback(_report_if_crashed(name))
 
         shutdown_event = asyncio.Event()
 
@@ -209,16 +302,23 @@ async def main_async(config_path: str) -> int:
             # Wait for shutdown signal
             await shutdown_event.wait()
         finally:
+            # Tell Home Assistant first, while the broker connection is still up
+            with contextlib.suppress(Exception):
+                await asyncio.wait_for(bridge.shutdown(), timeout=3)
+            await settings_handler.aclose()
+            persistence.flush()
+
             # Cleanup
             await poll_loop.stop()
             loop_task.cancel()
-            logger_task.cancel()
+            bridge_task.cancel()
 
-            with contextlib.suppress(asyncio.TimeoutError, asyncio.CancelledError):
+            # A task that crashed has already been reported by its done-callback
+            with contextlib.suppress(Exception, asyncio.CancelledError):
                 await asyncio.wait_for(loop_task, timeout=2)
 
-            with contextlib.suppress(asyncio.TimeoutError, asyncio.CancelledError):
-                await asyncio.wait_for(logger_task, timeout=1)
+            with contextlib.suppress(Exception, asyncio.CancelledError):
+                await asyncio.wait_for(bridge_task, timeout=2)
 
             # Polling I/O has ended: release the TCP connection or serial device
             client.close()
@@ -240,11 +340,7 @@ async def main_async(config_path: str) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Parse the command line and run the controller.
-
-    TO BE REMOVED: temporary demo implementation showing poll loop reading and logging
-    heat pump state. Will be replaced by Home Assistant integration (spec-006).
-    """
+    """Parse the command line and run the controller."""
     parser = argparse.ArgumentParser(prog="app", description="Fairland RS485 HA controller")
     parser.add_argument("--config", default="config.yaml", help="path to the YAML config file")
     parser.add_argument("--version", action="version", version=__version__)

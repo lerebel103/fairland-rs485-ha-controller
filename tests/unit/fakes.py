@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+import asyncio
+from collections.abc import AsyncIterator, Callable
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
 
+import aiomqtt
 from pymodbus.exceptions import ConnectionException, ModbusIOException
 
 from app.modbus.readonly_link import BlockResult, BlockSpec
@@ -19,6 +21,9 @@ class FakeClock:
 
     def monotonic(self) -> float:
         return self.now
+
+    def advance(self, seconds: float) -> None:
+        self.now += seconds
 
     async def sleep(self, seconds: float) -> None:
         self.sleeps.append(seconds)
@@ -157,6 +162,36 @@ class FakeWritableClient(FakeClient):
         return await self._call("write_register", address, 1, device_id, value)
 
 
+class FakeSettings:
+    """Implements `SettingsPort`; records `update()` calls and applies them."""
+
+    def __init__(
+        self,
+        gateway_host: str | None = None,
+        gateway_port: int = 4196,
+        poll_interval_s: int = 5,
+    ) -> None:
+        self.gateway_host = gateway_host
+        self.gateway_port = gateway_port
+        self.poll_interval_s = poll_interval_s
+        self.updates: list[dict[str, str | int]] = []
+
+    def update(self, **changes: str | int) -> None:
+        self.updates.append(dict(changes))
+        for name, value in changes.items():
+            setattr(self, name, value)
+
+
+class FakeGateway:
+    """Implements `GatewayPort`; records `reconnect()` calls."""
+
+    def __init__(self) -> None:
+        self.reconnects: list[tuple[str, int]] = []
+
+    async def reconnect(self, host: str, port: int) -> None:
+        self.reconnects.append((host, port))
+
+
 class FakeLink:
     """A `BlockReader` returning scripted results and recording the specs asked for."""
 
@@ -169,3 +204,87 @@ class FakeLink:
         if callable(self._results):
             return self._results(spec)
         return self._results.pop(0)
+
+
+@dataclass(frozen=True)
+class FakeIncoming:
+    topic: str
+    payload: bytes
+    retain: bool = False
+
+
+class _FakeContext:
+    def __init__(self, fake: FakeMqtt) -> None:
+        self._fake = fake
+
+    async def __aenter__(self) -> FakeMqtt:
+        fake = self._fake
+        fake.connects += 1
+        if fake.connect_failures > 0:
+            fake.connect_failures -= 1
+            raise aiomqtt.MqttError("fake connect failure")
+        fake.connected = True
+        fake.incoming = asyncio.Queue()
+        return fake
+
+    async def __aexit__(self, *exc: object) -> None:
+        self._fake.connected = False
+        self._fake.disconnects += 1
+
+
+class FakeMqtt:
+    """Implements `MqttSession` and is itself the `Connector`; no socket is ever opened.
+
+    `events` is the ordered log of publishes and subscriptions; each connect starts a fresh
+    incoming queue. `publishes` and `subscriptions` are derived views.
+    """
+
+    def __init__(self) -> None:
+        self.events: list[tuple] = []
+        self.wills: list[Any] = []
+        self.brokers: list[Any] = []
+        self.connects = 0
+        self.disconnects = 0
+        self.connected = False
+        self.connect_failures = 0
+        self.publish_failures = 0
+        self.incoming: asyncio.Queue[FakeIncoming | None] = asyncio.Queue()
+
+    def __call__(self, broker: Any, will: Any) -> _FakeContext:
+        self.brokers.append(broker)
+        self.wills.append(will)
+        return _FakeContext(self)
+
+    @property
+    def publishes(self) -> list[tuple[str, str | bytes, int, bool]]:
+        return [e[1:] for e in self.events if e[0] == "publish"]
+
+    @property
+    def subscriptions(self) -> list[tuple[str, int]]:
+        return [e[1:] for e in self.events if e[0] == "subscribe"]
+
+    def published(self, topic: str) -> list[tuple[str | bytes, int, bool]]:
+        return [(p, q, r) for t, p, q, r in self.publishes if t == topic]
+
+    def fail_next_publish(self, count: int = 1) -> None:
+        self.publish_failures += count
+
+    def inject(self, topic: str, payload: bytes | str, retain: bool = False) -> None:
+        data = payload.encode() if isinstance(payload, str) else payload
+        self.incoming.put_nowait(FakeIncoming(topic, data, retain))
+
+    async def publish(self, topic: str, payload: str | bytes, *, qos: int, retain: bool) -> None:
+        if self.publish_failures > 0:
+            self.publish_failures -= 1
+            raise aiomqtt.MqttError("fake publish failure")
+        self.events.append(("publish", topic, payload, qos, retain))
+
+    async def subscribe(self, topic: str, qos: int) -> None:
+        self.events.append(("subscribe", topic, qos))
+
+    async def messages(self) -> AsyncIterator[FakeIncoming]:
+        while True:
+            item = await self.incoming.get()
+            if item is None:
+                return
+            yield item
