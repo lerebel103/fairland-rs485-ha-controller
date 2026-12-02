@@ -396,3 +396,212 @@ class TestConfigUpdates:
         poll_loop._on_config_update(old_config, new_config)
 
         assert poll_loop._poll_interval_s == 15.0
+
+
+# ---- review of 2026-12-02: shutdown during I/O, error notification, link loss, concurrent updates ----
+
+
+class GatedClient:
+    """A client whose poll and write can be held open until the test releases them."""
+
+    def __init__(self, snapshot=None, hang=False):
+        self.snapshot = snapshot or make_snapshot()
+        self.connected = True
+        self.closed = 0
+        self.polls = 0
+        self.writes: list[tuple[str, int | bool]] = []
+        self.hang = hang
+        self.poll_gate: asyncio.Event | None = None
+        self.write_gate: asyncio.Event | None = None
+        self.in_poll = asyncio.Event()
+        self.in_write = asyncio.Event()
+        self.poll_error: Exception | None = None
+
+    async def poll(self):
+        self.polls += 1
+        self.in_poll.set()
+        if self.hang:
+            await asyncio.Event().wait()
+        if self.poll_gate is not None:
+            await self.poll_gate.wait()
+        if self.poll_error is not None:
+            raise self.poll_error
+        return self.snapshot
+
+    async def write(self, key, value):
+        self.writes.append((key, value))
+        self.in_write.set()
+        if self.write_gate is not None:
+            await self.write_gate.wait()
+            self.write_gate = None
+        return WriteResult(key=key, status=WriteStatus.CONFIRMED, written=int(value), read_back=int(value))
+
+    def close(self):
+        self.closed += 1
+        self.connected = False
+
+
+async def fast_sleep(seconds: float) -> None:
+    await asyncio.sleep(0.001)
+
+
+def make_loop(client, config, state=None, **kw) -> PollLoop:
+    state = state or AppState(
+        poll_snapshot=None,
+        settings=ControlSettings(poll_interval_s=10.0, heating_target_c=28.0, cooling_target_c=20.0),
+        connection_state=ConnectionState.DISCONNECTED,
+        last_write=None,
+        updated_at=datetime.now(UTC),
+    )
+    kw.setdefault("sleep_fn", fast_sleep)
+    return PollLoop(client=client, config=config, state=state, **kw)
+
+
+def with_interval(config: Config, seconds: float) -> Config:
+    from dataclasses import replace
+
+    return replace(config, control=replace(config.control, poll_interval_s=seconds))
+
+
+class TestShutdownDuringIO:
+    async def test_stop_wakes_the_idle_wait_without_polling(self, config):
+        client = GatedClient()
+        loop = make_loop(client, config, sleep_fn=asyncio.sleep)  # a real 10 s interval
+        task = asyncio.create_task(loop.run())
+        await asyncio.sleep(0.01)
+        started = asyncio.get_running_loop().time()
+        await loop.stop()
+        await task
+        assert asyncio.get_running_loop().time() - started < 1.0
+        assert client.polls == 0 and client.closed == 0
+
+    async def test_stop_lets_an_active_poll_finish(self, config):
+        client = GatedClient()
+        client.poll_gate = asyncio.Event()
+        loop = make_loop(client, config)
+        task = asyncio.create_task(loop.run())
+        await client.in_poll.wait()
+        stopping = asyncio.create_task(loop.stop())
+        await asyncio.sleep(0.02)
+        assert not stopping.done(), "stop() must wait for the active poll, not cancel it"
+        client.poll_gate.set()
+        await stopping
+        await task
+        assert loop.get_state().poll_snapshot is client.snapshot
+        assert client.polls == 1 and client.closed == 0
+
+    async def test_stop_lets_an_active_write_finish_and_records_it(self, config):
+        client = GatedClient()
+        client.write_gate = asyncio.Event()
+        loop = make_loop(client, config)
+        loop.enqueue_command("power_mode", 1)
+        task = asyncio.create_task(loop.run())
+        await client.in_write.wait()
+        stopping = asyncio.create_task(loop.stop())
+        await asyncio.sleep(0.02)
+        assert not stopping.done(), "stop() must wait for the active write and its read-back"
+        client.write_gate.set()
+        await stopping
+        await task
+        last = loop.get_state().last_write
+        assert last is not None and (last.key, last.attempted_value, last.result) == (
+            "power_mode",
+            1,
+            WriteStatus.CONFIRMED,
+        )
+        assert client.closed == 0
+
+    async def test_io_that_outlasts_the_timeout_is_cancelled_and_the_connection_closed(self, config):
+        client = GatedClient(hang=True)
+        loop = make_loop(client, config, stop_timeout_s=0.05)
+        task = asyncio.create_task(loop.run())
+        await client.in_poll.wait()
+        await loop.stop()
+        assert task.done()
+        assert client.closed == 1
+
+
+class TestErrorNotification:
+    async def test_a_poll_exception_is_published_to_subscribers(self, config):
+        client = GatedClient()
+        client.poll_error = RuntimeError("bus down")
+        loop = make_loop(client, config)
+        seen: list[tuple[int, int]] = []
+        loop.on_state_changed(lambda old, new: seen.append((old.poll_error_count, new.poll_error_count)))
+        task = asyncio.create_task(loop.run())
+        await asyncio.sleep(0.05)
+        await loop.stop()
+        await task
+        assert seen and seen[0] == (0, 1)
+        assert all(new == old + 1 for old, new in seen)
+
+
+class TestConnectionState:
+    def connected_state(self):
+        return AppState(
+            poll_snapshot=None,
+            settings=ControlSettings(poll_interval_s=10.0, heating_target_c=28.0, cooling_target_c=20.0),
+            connection_state=ConnectionState.CONNECTED,
+            last_write=None,
+            updated_at=datetime.now(UTC),
+        )
+
+    async def run_one_poll(self, loop, client):
+        task = asyncio.create_task(loop.run())
+        await client.in_poll.wait()
+        await asyncio.sleep(0.01)
+        await loop.stop()
+        await task
+
+    async def test_a_lost_connection_after_a_good_poll_is_failed(self, config):
+        client = GatedClient(snapshot=make_snapshot(complete=False))
+        client.connected = False  # the client returns failed blocks, it does not raise
+        loop = make_loop(client, config, state=self.connected_state())
+        await self.run_one_poll(loop, client)
+        assert loop.get_state().connection_state == ConnectionState.FAILED
+
+    async def test_an_incomplete_poll_on_a_live_connection_keeps_the_state(self, config):
+        client = GatedClient(snapshot=make_snapshot(complete=False))
+        loop = make_loop(client, config, state=self.connected_state())
+        await self.run_one_poll(loop, client)
+        assert loop.get_state().connection_state == ConnectionState.CONNECTED
+
+
+class TestUpdatesDuringWrites:
+    async def test_a_config_update_during_a_write_is_kept(self, config):
+        client = GatedClient()
+        client.write_gate = asyncio.Event()
+        updater = ConfigUpdater()
+        loop = make_loop(client, config, config_updater=updater)
+        loop.enqueue_command("power_mode", 1)
+        task = asyncio.create_task(loop.run())
+        await client.in_write.wait()
+        updater.update_config(with_interval(config, 15.0))
+        client.write_gate.set()
+        await asyncio.sleep(0.01)
+        await loop.stop()
+        await task
+        state = loop.get_state()
+        assert state.settings.poll_interval_s == 15.0
+        assert state.last_write is not None and state.last_write.key == "power_mode"
+
+    async def test_a_config_update_made_by_a_subscriber_is_kept(self, config):
+        client = GatedClient()
+        updater = ConfigUpdater()
+        loop = make_loop(client, config, config_updater=updater)
+
+        def on_change(old, new):
+            if new.last_write is not None and new.last_write.key == "power_mode":
+                updater.update_config(with_interval(config, 20.0))
+
+        loop.on_state_changed(on_change)
+        loop.enqueue_command("power_mode", 1)
+        loop.enqueue_command("power", True)
+        task = asyncio.create_task(loop.run())
+        await asyncio.sleep(0.05)
+        await loop.stop()
+        await task
+        state = loop.get_state()
+        assert state.settings.poll_interval_s == 20.0
+        assert state.last_write is not None and state.last_write.key == "power"
+        assert client.writes == [("power_mode", 1), ("power", True)]

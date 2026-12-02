@@ -220,6 +220,9 @@ async def main_async(config_path: str) -> int:
             with contextlib.suppress(asyncio.TimeoutError, asyncio.CancelledError):
                 await asyncio.wait_for(logger_task, timeout=1)
 
+            # Polling I/O has ended: release the TCP connection or serial device
+            client.close()
+
             final_state = poll_loop.get_state()
             logger.info(
                 f"Poll loop stopped. Final errors: {final_state.poll_error_count} polls, "

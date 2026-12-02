@@ -48,6 +48,7 @@ class PollLoop:
         state: AppState,
         config_updater: ConfigUpdater | None = None,
         sleep_fn: Callable[[float], Awaitable[None]] | None = None,
+        stop_timeout_s: float = 5.0,
     ):
         """
         Initialize the poll loop.
@@ -58,6 +59,7 @@ class PollLoop:
             state: AppState to maintain (mutable internally, frozen externally)
             config_updater: Optional ConfigUpdater to register for config changes
             sleep_fn: Optional async sleep function (for testing; defaults to asyncio.sleep)
+            stop_timeout_s: How long stop() lets an active poll or write finish before cancelling it
         """
         self._client = client
         self._config = config
@@ -66,7 +68,9 @@ class PollLoop:
         self._sleep_fn = sleep_fn or asyncio.sleep
         self._command_queue: deque[Command] = deque(maxlen=100)
         self._poll_interval_s = config.control.poll_interval_s
+        self._stop_timeout_s = stop_timeout_s
         self._shutdown = False
+        self._wake = asyncio.Event()  # set by stop() to end the idle wait between polls
         self._run_task: asyncio.Task[None] | None = None
         self._subscribers: list[Callable[[AppState, AppState], None]] = []
 
@@ -88,37 +92,34 @@ class PollLoop:
         6. Notify subscribers
         """
         self._shutdown = False  # Reset shutdown flag to allow restart
+        self._wake.clear()
         self._run_task = asyncio.current_task()
         try:
             while not self._shutdown:
-                try:
-                    await self._sleep_fn(self._poll_interval_s)
-                except asyncio.CancelledError:
-                    # Cancelled sleep is treated as shutdown signal
-                    break
+                await self._idle_wait()
 
                 # Recheck shutdown after sleep (P10.1)
                 if self._shutdown:
                     break
 
-                # Poll the pump
+                # Poll the pump. stop() does not cancel this: an active poll or write runs to the end
+                # (bounded by stop_timeout_s) so that a write accepted by the pump keeps its read-back.
+                old_state = self._state
                 try:
                     snapshot = await self._client.poll()
                 except Exception as e:
                     logger.exception(f"Poll failed with exception: {e}")
-                    self._state = replace(
-                        self._state,
-                        poll_error_count=self._state.poll_error_count + 1,
-                    )
+                    self._state = replace(self._state, poll_error_count=self._state.poll_error_count + 1)
+                    self._notify_subscribers(old_state, self._state)
                     continue
 
-                # Update poll snapshot and connection state
-                old_state = self._state
+                # Update poll snapshot and connection state; read self._state after the await so a
+                # config update received during the poll is kept
                 self._state = self._update_state_from_poll(self._state, snapshot)
 
                 # Apply any queued commands
                 if self._command_queue:
-                    self._state = await self._apply_commands(self._state)
+                    await self._apply_commands()
 
                 # Notify subscribers of state change
                 self._notify_subscribers(old_state, self._state)
@@ -132,21 +133,39 @@ class PollLoop:
         """
         Gracefully stop the poll loop.
 
-        Sets shutdown flag, waits for the current poll cycle to complete,
-        and waits for any active I/O to finish before returning.
-        All queued commands are discarded.
+        Sets the shutdown flag, wakes the idle wait between polls, and lets an active poll or
+        write finish, for at most stop_timeout_s (P10.2). Only if it is still running then is
+        the loop cancelled, and the client connection closed so that a half-finished exchange
+        cannot be picked up by the next request. All queued commands are discarded.
         """
         logger.debug("Stopping poll loop")
         self._shutdown = True
         self._command_queue.clear()
+        self._wake.set()
 
-        # Wake any idle sleep and wait for it to finish
-        if self._run_task and not self._run_task.done():
-            self._run_task.cancel()
+        task = self._run_task
+        if task is None or task.done():
+            return
+        _, pending = await asyncio.wait({task}, timeout=self._stop_timeout_s)
+        if pending:
+            logger.warning(f"Poll loop still busy after {self._stop_timeout_s}s; cancelling and closing the connection")
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+            self._client.close()
 
-            # Wait for the loop to finish with bounded timeout (P10.2)
-            with contextlib.suppress(TimeoutError, asyncio.CancelledError):
-                await asyncio.wait_for(self._run_task, timeout=5.0)
+    async def _idle_wait(self) -> None:
+        """Wait one poll interval, or less if stop() wakes the loop."""
+        if self._wake.is_set():
+            return
+        sleep = asyncio.ensure_future(self._sleep_fn(self._poll_interval_s))
+        wake = asyncio.ensure_future(self._wake.wait())
+        try:
+            await asyncio.wait({sleep, wake}, return_when=asyncio.FIRST_COMPLETED)
+        finally:
+            for pending in (sleep, wake):
+                pending.cancel()
+            await asyncio.gather(sleep, wake, return_exceptions=True)
 
     def get_state(self) -> AppState:
         """Return a frozen copy of the current application state."""
@@ -189,10 +208,15 @@ class PollLoop:
         Returns:
             New frozen AppState with updated snapshot and connection state
         """
-        # Determine connection state: CONNECTED only if complete, else check for transport loss
-        # Incomplete snapshots with partial register coverage preserve previous state (P1.3)
-        # Only mark FAILED if transport is actually down
-        new_connection_state = ConnectionState.CONNECTED if snapshot.complete else state.connection_state
+        # The client reports lost transport as failed blocks rather than raising, so ask it whether
+        # the connection is still up: down is FAILED. On a live connection a complete snapshot is
+        # CONNECTED and an incomplete one (partial register coverage) keeps the previous state (P1.3).
+        if not self._client.connected:
+            new_connection_state = ConnectionState.FAILED
+        elif snapshot.complete:
+            new_connection_state = ConnectionState.CONNECTED
+        else:
+            new_connection_state = state.connection_state
 
         new_state = replace(
             state,
@@ -222,62 +246,45 @@ class PollLoop:
 
         return replace(new_state, poll_error_count=poll_error_count)
 
-    async def _apply_commands(self, state: AppState) -> AppState:
+    async def _apply_commands(self) -> None:
         """
         Apply all queued commands via client.write().
 
-        Updates state incrementally after each write (P4.5) rather than
-        only at cycle end, so get_state() reflects recent write results.
-
-        Args:
-            state: Current state
-
-        Returns:
-            New frozen AppState with updated last_write status
+        Each result is merged into the loop's latest state once its write returns, not into a
+        copy taken before the await, so a config update received during the write (or made by a
+        subscriber callback) is kept. Each result is published before the next write (P4.5).
         """
-        current_state = state
         while self._command_queue:
             command = self._command_queue.popleft()
+            failed = False
             try:
                 result = await self._client.write(command.key, command.value)
-                # Record the original command value, not the encoded written value (P4.1)
-                new_state = replace(
-                    current_state,
-                    last_write=LastWrite(
-                        key=result.key,
-                        attempted_value=command.value,  # Use command value, not result.written
-                        result=result.status,
-                        timestamp=datetime.now(UTC),
-                    ),
-                )
-                logger.debug(f"Write {command.key}={command.value} -> {result.status}")
             except Exception as e:
                 # Exception path: log at error level with diagnostics (P4.4)
                 logger.error(f"Write {command.key}={command.value} raised exception: {type(e).__name__}: {e}")
-                new_state = replace(
-                    current_state,
-                    last_write=LastWrite(
-                        key=command.key,
-                        attempted_value=command.value,
-                        result="failed",
-                        timestamp=datetime.now(UTC),
-                    ),
-                    write_error_count=current_state.write_error_count + 1,
-                )
+                key, status, failed = command.key, "failed", True
             else:
-                # Normal result path: check for failure and log at error level (P4.4)
+                key, status = result.key, result.status
+                logger.debug(f"Write {command.key}={command.value} -> {result.status}")
                 if result.status == "failed":
+                    # Normal failure path: log at error level (P4.4)
                     logger.error(
                         f"Write {command.key}={command.value} failed: {result.status} "
                         f"(exception_code={result.exception_code})"
                     )
-                    new_state = replace(new_state, write_error_count=current_state.write_error_count + 1)
+                    failed = True
 
-            # Publish each write result before awaiting next command (P4.5)
-            self._notify_subscribers(current_state, new_state)
-            current_state = new_state
-
-        return current_state
+            before = self._state
+            # Record the original command value, not the encoded written value (P4.1)
+            after = replace(
+                before,
+                last_write=LastWrite(
+                    key=key, attempted_value=command.value, result=status, timestamp=datetime.now(UTC)
+                ),
+                write_error_count=before.write_error_count + (1 if failed else 0),
+            )
+            self._state = after
+            self._notify_subscribers(before, after)
 
     def _notify_subscribers(self, old_state: AppState, new_state: AppState) -> None:
         """

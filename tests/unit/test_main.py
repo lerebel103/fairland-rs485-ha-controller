@@ -127,6 +127,12 @@ def test_describe_value_uses_the_selected_profile(profile, key, raw, expected):
 class FakeClient:
     def __init__(self, fail=False):
         self.fail = fail
+        self.connected = True
+        self.closed = 0
+
+    def close(self):
+        self.closed += 1
+        self.connected = False
 
     async def poll(self):
         if self.fail:
@@ -166,8 +172,10 @@ async def run_until_logged(tmp_path, monkeypatch, caplog, client, wanted, poll_i
 
 
 async def test_poll_results_are_logged_with_profile_names(tmp_path, monkeypatch, caplog):
-    result = await run_until_logged(tmp_path, monkeypatch, caplog, FakeClient(), "target_temp_heating")
+    client = FakeClient()
+    result = await run_until_logged(tmp_path, monkeypatch, caplog, client, "target_temp_heating")
     assert result == 0
+    assert client.closed == 1, "shutdown must release the Modbus connection"
     assert "[POLL] operating_mode: 0 (auto)" in caplog.text
     assert "[POLL] power_mode: 3 (turbo)" in caplog.text
     assert "[POLL] target_temp_heating: 116 (28.0 °C)" in caplog.text
