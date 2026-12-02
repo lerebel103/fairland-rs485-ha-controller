@@ -34,6 +34,7 @@ Model roles are defined in `docs/ways-of-working.md` (Model roles): *reasoning* 
 - **Plan:** write the change's artifacts, no application code, then stop for the user's approval.
 - **Execute:** read only the change folder and the files its `design.md` lists. If that is not enough, stop and say what is missing. Tick a task when its verifying command passes.
 - **Review:** you do not review your own work. Before a PR, run `code-reviewer` (and `safety-reviewer` when the change can reach the pump) once, from `.claude/agents/`; in other tools, paste the reviewer file into a fresh session. At most one follow-up round to check fixes.
+- **PR review comments:** follow the `pr-feedback` skill. A round is finished only when every thread has a reply and is resolved, shown by `uv run python scripts/pr_threads.py check <pr>` exiting 0, and the reviewer's latest review is on the head commit. Replying does not resolve a thread.
 
 ## Cost rules
 
@@ -63,5 +64,7 @@ Model roles are defined in `docs/ways-of-working.md` (Model roles): *reasoning* 
 | Commands, worktrees, data handoff, CI | `docs/dev-workflow.md` |
 | Behaviour that is built | `openspec/specs/` |
 | Hardware procedures | `.claude/skills/` (`live-probe`, `modbus-register`, `release`) |
+| PR review feedback | `.claude/skills/pr-feedback`, `scripts/pr_threads.py` |
+| Skills for every tool | `.claude/skills/` and `.kiro/skills/` hold identical copies; `tests/unit/test_skills.py` fails if they differ |
 
 Read the relevant document before changing related code. Update it in the same PR when a fact or decision changes.

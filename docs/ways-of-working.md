@@ -58,7 +58,7 @@ New session, coding model, `openspec-apply-change`. It reads the change folder a
 
 With the maintainer's permission: commit (prefix `feat`, `fix`, `docs`, `test`, `chore`, `ci`, `spec`), push the branch, open the PR against `main` (or the parent feature branch for a stacked change) using `.github/pull_request_template.md`. Link the change folder and include the review summary. Copilot is requested automatically.
 
-Handle review comments by fetching them with `gh pr view <n> --comments` and `gh api repos/{owner}/{repo}/pulls/<n>/comments`. Check each against the code and the spec, since Copilot has not read the spec. Triage, fix test-first, and if a fix touches code that can reach the pump, run `safety-reviewer` on it again. Show the maintainer the diff, push with permission, reply to every thread and resolve it. A comment that exposes a gap in the design is fixed in the design too.
+Handle review comments by fetching them with `gh pr view <n> --comments` and `gh api repos/{owner}/{repo}/pulls/<n>/comments`. Check each against the code and the spec, since Copilot has not read the spec. Triage, fix test-first, and if a fix touches code that can reach the pump, run `safety-reviewer` on it again. Show the maintainer the diff, push with permission, reply to every thread and resolve it. A comment that exposes a gap in the design is fixed in the design too. The steps are in the `pr-feedback` skill; `uv run python scripts/pr_threads.py resolve <n>` closes the answered threads and `check <n>` exits 1 while any thread is open.
 
 ### 5. Close
 
@@ -128,4 +128,4 @@ Set once on GitHub by the maintainer.
 
 ## Tool setup
 
-OpenSpec needs Node 22.20+ (`npm i -g @fission-ai/openspec`, or `npx @fission-ai/openspec`). Skills are committed under `.claude/skills/` and `.kiro/skills/`, so nothing needs installing to follow the process. After upgrading OpenSpec, run `openspec update`. Pick the model per phase as described in Model roles.
+OpenSpec needs Node 22.20+ (`npm i -g @fission-ai/openspec`, or `npx @fission-ai/openspec`). Skills are committed under `.claude/skills/` and `.kiro/skills/`, so nothing needs installing to follow the process. The two folders hold identical copies, each `SKILL.md` with a `name` and `description`; edit one, copy it to the other, and `tests/unit/test_skills.py` checks both. After upgrading OpenSpec, run `openspec update`. Pick the model per phase as described in Model roles.
