@@ -8,7 +8,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock
 
 import pytest
 
-from app.config import BrokerConfig, Config, ConfigUpdater, ControlConfig, GatewayConfig
+from app.config import BrokerConfig, Config, ConfigUpdater, ControlConfig, ModbusConfig
 from app.control import PollLoop, QueueFullError
 from app.modbus.client import ModbusClient, PollSnapshot, WriteResult, WriteStatus
 from app.modbus.model import Table
@@ -21,7 +21,15 @@ def config() -> Config:
     """Create a test config."""
     return Config(
         broker=BrokerConfig(host="localhost", port=1883, username=None, password=None),
-        gateway=GatewayConfig(host="localhost", port=4196, unit_id=1, framing="TCP"),
+        modbus=ModbusConfig(
+            mode="tcp",
+            host="localhost",
+            port=4196,
+            unit_id=1,
+            framing="TCP",
+            restore_unit_id=False,
+            timeout=3,
+        ),
         board_profile_key="mwh366",
         control=ControlConfig(poll_interval_s=10.0, heating_target_c=28.0, cooling_target_c=20.0),
     )

@@ -35,7 +35,9 @@ from app.modbus.readonly_link import (
     Outcome,
     classify_reply,
     open_client,
+    open_serial_client,
 )
+from app.modbus.rtu_repair import UnitIdRestorer
 
 BACKOFF_START_S = 1.0
 BACKOFF_MAX_S = 60.0
@@ -92,11 +94,20 @@ class ModbusClient:
         self,
         profile: BoardProfile,
         *,
+        # TCP gateway parameters
         host: str = "",
         port: int = 502,
+        # Serial device parameters
+        serial_port: str = "",
+        baudrate: int = 9600,
+        parity: str = "N",
+        bytesize: int = 8,
+        stopbits: int = 1,
+        # Common parameters
         unit_id: int | None = None,
         framing: Framing = Framing.TCP,
         timeout: float = DEFAULT_TIMEOUT_S,
+        restore_unit_id: bool = False,
         connector: Connector | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         monotonic: Callable[[], float] = time.monotonic,
@@ -107,8 +118,31 @@ class ModbusClient:
         low, high = profile.unit_id_range
         if not low <= self._unit_id <= high:
             raise ValueError(f"unit id {self._unit_id} is outside {low}..{high} for board {profile.key}")
-        self._framing = framing
-        self._connector: Connector = connector or (lambda: open_client(host, port, timeout, framing))  # type: ignore[return-value]
+        # A serial device always speaks RTU, so the RTU-only stale-stream and unconfirmed-reply
+        # handling must apply whatever framing the caller passed.
+        self._framing = Framing.RTU if serial_port else framing
+
+        # Set up the connector with optional unit ID restorer for transparent gateways
+        if connector is not None:
+            self._connector: Connector = connector
+        else:
+            # Determine if we're using TCP or serial
+            if serial_port:
+                # Serial RTU mode
+                serial_restorer = UnitIdRestorer() if restore_unit_id else None
+                self._connector = lambda: open_serial_client(
+                    serial_port, baudrate, parity, bytesize, stopbits, timeout, trace_packet=serial_restorer
+                )
+            else:
+                # TCP mode
+                if restore_unit_id:
+                    if framing != Framing.RTU:
+                        raise ValueError("restore_unit_id requires framing=RTU")
+                    restorer = UnitIdRestorer()
+                    self._connector = lambda: open_client(host, port, timeout, framing, trace_packet=restorer)
+                else:
+                    self._connector = lambda: open_client(host, port, timeout, framing)
+
         self._sleep = sleep
         self._monotonic = monotonic
         self._now = now
