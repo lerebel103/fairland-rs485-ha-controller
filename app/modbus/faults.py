@@ -23,6 +23,7 @@ def decode_faults(bits: Sequence[bool], faults: Mapping[int, Fault], start: int)
             continue
         address = start + offset
         active.append(
-            faults.get(address) or Fault(address, f"DI{address}", f"Unknown fault at discrete input {address}")
+            faults.get(address)
+            or Fault(address, f"DI{address}", f"Unknown fault at discrete input {address}", short="unknown")
         )
     return active

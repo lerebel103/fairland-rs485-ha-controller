@@ -1,4 +1,10 @@
-## ADDED Requirements
+# modbus-connection Specification
+
+## Purpose
+
+Choose and configure how the controller reaches the pump, either a Modbus TCP gateway or a serial RTU device, and keep older configurations working.
+
+## Requirements
 
 ### Requirement: Connection mode (R1)
 
@@ -53,12 +59,14 @@ The `modbus.timeout` option SHALL apply to both modes.
 - **THEN** the system SHALL raise a `ConfigError` naming `timeout`.
 
 ### Requirement: Runtime updates keep the connection settings (R5)
+A runtime update of a control setting SHALL keep the connection settings of the current config.
 
 #### Scenario: 5.1
 - **WHEN** a control setting is updated at runtime in serial mode
 - **THEN** the system SHALL keep the serial port, serial parameters and timeout of the current config.
 
 ### Requirement: Startup and logging (R6)
+The controller SHALL fail startup cleanly on an invalid config and SHALL log poll results and the final error counts.
 
 #### Scenario: 6.1
 - **WHEN** the config is invalid
@@ -77,6 +85,7 @@ The `modbus.timeout` option SHALL apply to both modes.
 - **THEN** the system SHALL report the poll and write error counts of the final state.
 
 ### Requirement: Serial deployment under Docker (R7)
+A serial install SHALL be deployable under Docker through a separate compose file.
 
 #### Scenario: 7.1
 - **WHEN** a serial install is started with `docker-compose.serial.yml`

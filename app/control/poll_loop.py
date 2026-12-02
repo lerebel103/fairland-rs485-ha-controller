@@ -11,11 +11,16 @@ from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 
 from app.config import Config, ConfigUpdater
+from app.log_throttle import LogThrottle, safe_text
 from app.modbus.client import ModbusClient
 from app.modbus.readonly_link import Outcome
 from app.state import AppState, ConnectionState, LastWrite, PollSnapshot
 
 logger = logging.getLogger(__name__)
+
+# Constant keys for the recurring failure paths (spec L3, L4, L5)
+POLL_BLOCKS_FAILED = "poll_blocks_failed"
+POLL_RAISED = "poll_raised"
 
 
 class QueueFullError(Exception):
@@ -49,6 +54,7 @@ class PollLoop:
         config_updater: ConfigUpdater | None = None,
         sleep_fn: Callable[[float], Awaitable[None]] | None = None,
         stop_timeout_s: float = 5.0,
+        throttle: LogThrottle | None = None,
     ):
         """
         Initialize the poll loop.
@@ -62,6 +68,7 @@ class PollLoop:
             stop_timeout_s: How long stop() lets an active poll or write finish before cancelling it
         """
         self._client = client
+        self._throttle = throttle or LogThrottle(logger)
         self._config = config
         self._state = state
         self._config_updater = config_updater
@@ -108,10 +115,14 @@ class PollLoop:
                 try:
                     snapshot = await self._client.poll()
                 except Exception as e:
-                    logger.exception(f"Poll failed with exception: {e}")
+                    self._throttle.error(
+                        POLL_RAISED, "Poll failed with exception: %s: %s", type(e).__name__, safe_text(e)
+                    )
                     self._state = replace(self._state, poll_error_count=self._state.poll_error_count + 1)
                     self._notify_subscribers(old_state, self._state)
                     continue
+
+                self._throttle.clear(POLL_RAISED)
 
                 # Update poll snapshot and connection state; read self._state after the await so a
                 # config update received during the poll is kept
@@ -225,24 +236,34 @@ class PollLoop:
             updated_at=snapshot.taken_at,  # Use snapshot timestamp, not loop time (P1.2)
         )
 
-        # Log failures: both REFUSED (Modbus exceptions) and other failures (P12.2, P12.3)
+        # Count failures: both REFUSED (Modbus exceptions) and other failures (P12.2, P12.3). One
+        # throttled line per condition, not one per block: an outage fails every block of every pass.
         poll_error_count = state.poll_error_count
+        failures: list[str] = []
         for block in snapshot.blocks:
             if block.outcome == Outcome.REFUSED and block.exception_code is not None:
-                logger.warning(
-                    f"Poll block refused: {block.spec.table}[{block.spec.start}:"
-                    f"{block.spec.start + block.spec.count}] - "
-                    f"exception code {block.exception_code}"
+                failures.append(
+                    f"{block.spec.table}[{block.spec.start}:{block.spec.start + block.spec.count}] refused "
+                    f"(exception code {block.exception_code})"
                 )
                 poll_error_count += 1
             elif block.outcome == Outcome.FAILED:
-                reason_msg = f" ({block.reason})" if block.reason else ""
-                exc_msg = f" exception code {block.exception_code}" if block.exception_code is not None else ""
-                logger.warning(
-                    f"Poll block failed: {block.spec.table}[{block.spec.start}:"
-                    f"{block.spec.start + block.spec.count}]{reason_msg}{exc_msg}"
+                reason = f" ({block.reason})" if block.reason else ""
+                code = f" exception code {block.exception_code}" if block.exception_code is not None else ""
+                failures.append(
+                    f"{block.spec.table}[{block.spec.start}:{block.spec.start + block.spec.count}] failed{reason}{code}"
                 )
                 poll_error_count += 1
+        if failures:
+            self._throttle.warning(
+                POLL_BLOCKS_FAILED,
+                "Poll: %d of %d block(s) failed, first: %s",
+                len(failures),
+                len(snapshot.blocks),
+                failures[0],
+            )
+        else:
+            self._throttle.clear(POLL_BLOCKS_FAILED)
 
         return replace(new_state, poll_error_count=poll_error_count)
 

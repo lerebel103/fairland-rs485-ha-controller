@@ -1,3 +1,5 @@
+> Superseded by `mqtt-discovery-sensors`; closed without implementation.
+
 # Implementation Tasks: Demo Poll Loop
 
 ## Checklist

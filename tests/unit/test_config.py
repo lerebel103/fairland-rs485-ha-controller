@@ -1,5 +1,6 @@
 """Tests for config loading, validation, and updates."""
 
+import logging
 import tempfile
 from pathlib import Path
 from threading import Thread
@@ -148,7 +149,7 @@ def test_load_config_defaults(temp_config_file):
     assert result.modbus.unit_id == 1
     assert result.modbus.framing == Framing.AUTO
     assert result.board_profile_key == "mwh366"
-    assert result.control.poll_interval_s == 10
+    assert result.control.poll_interval_s == 5
 
 
 def test_load_config_valid(temp_config_file, valid_config_dict):
@@ -693,3 +694,184 @@ def test_merge_keeps_every_serial_field(tmp_path, temp_config_file):
     new = merge_config_update(old, {"poll_interval_s": 20})
     assert new.control.poll_interval_s == 20
     assert new.modbus == old.modbus
+
+
+# --- Poll interval: integer 1 to 30 seconds, default 5 (config-and-state P1) ---
+
+
+@pytest.mark.parametrize("bad", [0, 31, -1, 0.5, 10.0, True, "abc", "0.5", "31", None])
+def test_poll_interval_must_be_an_integer_from_1_to_30(temp_config_file, valid_config_dict, bad):
+    valid_config_dict["control"]["poll_interval_s"] = bad
+    with open(temp_config_file, "w") as f:
+        yaml.dump(valid_config_dict, f)
+    with pytest.raises(ConfigError, match="poll_interval_s"):
+        load_config(temp_config_file)
+
+
+@pytest.mark.parametrize(("raw", "expected"), [(1, 1), (30, 30), ("7", 7)])
+def test_poll_interval_accepts_the_range_limits_and_integer_strings(temp_config_file, valid_config_dict, raw, expected):
+    valid_config_dict["control"]["poll_interval_s"] = raw
+    with open(temp_config_file, "w") as f:
+        yaml.dump(valid_config_dict, f)
+    assert load_config(temp_config_file).control.poll_interval_s == expected
+
+
+def test_runtime_poll_interval_update_outside_the_range_is_rejected(temp_config_file, valid_config_dict):
+    with open(temp_config_file, "w") as f:
+        yaml.dump(valid_config_dict, f)
+    old = load_config(temp_config_file)
+    for bad in (0, 31, 2.5, True):
+        with pytest.raises(ConfigError, match="poll_interval_s"):
+            merge_config_update(old, {"poll_interval_s": bad})
+
+
+# --- Gateway host and port are runtime-updatable and persisted (modbus-connection R5) ---
+
+
+def test_merge_updates_gateway_host_and_port_in_tcp_mode(temp_config_file, valid_config_dict):
+    valid_config_dict["modbus"].update(timeout=7.0, framing="RTU_OVER_TCP", unit_id=3)
+    with open(temp_config_file, "w") as f:
+        yaml.dump(valid_config_dict, f)
+    old = load_config(temp_config_file)
+    new = merge_config_update(old, {"gateway_host": "gw.local", "gateway_port": 4196})
+    assert (new.modbus.host, new.modbus.port) == ("gw.local", 4196)
+    assert (new.modbus.timeout, new.modbus.framing, new.modbus.unit_id) == (7.0, "RTU_OVER_TCP", 3)
+    assert new.control == old.control
+
+
+@pytest.mark.parametrize(
+    "update", [{"gateway_host": ""}, {"gateway_host": 5}, {"gateway_port": 0}, {"gateway_port": 70000}]
+)
+def test_merge_rejects_an_invalid_gateway_address(temp_config_file, valid_config_dict, update):
+    with open(temp_config_file, "w") as f:
+        yaml.dump(valid_config_dict, f)
+    old = load_config(temp_config_file)
+    with pytest.raises(ConfigError):
+        merge_config_update(old, update)
+
+
+def test_merge_rejects_gateway_updates_in_serial_mode(tmp_path, valid_config_dict):
+    device = tmp_path / "ttyUSB0"
+    device.touch()
+    valid_config_dict["modbus"] = {"mode": "serial", "serial_port": str(device)}
+    path = tmp_path / "config.yaml"
+    path.write_text(yaml.dump(valid_config_dict))
+    old = load_config(str(path))
+    for key, value in (("gateway_host", "gw.local"), ("gateway_port", 4196)):
+        with pytest.raises(ConfigError, match=key):
+            merge_config_update(old, {key: value})
+
+
+def test_persistence_writes_the_gateway_address_to_the_modbus_section(temp_config_file, valid_config_dict):
+    with open(temp_config_file, "w") as f:
+        yaml.dump(valid_config_dict, f)
+    new = merge_config_update(load_config(temp_config_file), {"gateway_host": "gw.local", "gateway_port": 4196})
+    persistence = Persistence(temp_config_file, debounce_delay_s=0.0)
+    persistence._pending_config = new
+    persistence._do_save()
+    saved = yaml.safe_load(Path(temp_config_file).read_text())
+    assert saved["modbus"]["host"] == "gw.local"
+    assert saved["modbus"]["port"] == 4196
+    assert saved["modbus"]["unit_id"] == 1
+    assert load_config(temp_config_file).modbus.host == "gw.local"
+
+
+def test_persistence_keeps_a_legacy_gateway_section(temp_config_file):
+    legacy = {"broker": {"host": "1.2.3.4"}, "gateway": {"host": "2.3.4.5"}}
+    with open(temp_config_file, "w") as f:
+        yaml.dump(legacy, f)
+    new = merge_config_update(load_config(temp_config_file), {"gateway_host": "gw.local"})
+    persistence = Persistence(temp_config_file, debounce_delay_s=0.0)
+    persistence._pending_config = new
+    persistence._do_save()
+    saved = yaml.safe_load(Path(temp_config_file).read_text())
+    assert "modbus" not in saved
+    assert saved["gateway"]["host"] == "gw.local"
+    reloaded = load_config(temp_config_file)
+    assert (reloaded.modbus.host, reloaded.modbus.port) == ("gw.local", 4196)
+
+
+# --- device_id and flushing a pending save -----------------------------------------------------------
+
+
+def test_device_id_defaults_and_is_kept_across_updates(temp_config_file, valid_config_dict):
+    with open(temp_config_file, "w") as f:
+        yaml.dump(valid_config_dict, f)
+    config = load_config(temp_config_file)
+    assert config.device_id == "pool_heat_pump"
+    valid_config_dict["device_id"] = "pool_2"
+    with open(temp_config_file, "w") as f:
+        yaml.dump(valid_config_dict, f)
+    config = load_config(temp_config_file)
+    assert config.device_id == "pool_2"
+    assert merge_config_update(config, {"poll_interval_s": 7}).device_id == "pool_2"
+
+
+@pytest.mark.parametrize("bad", ["", "Pool", "pool heat", "a" * 33, 5, None])
+def test_device_id_must_be_a_short_lowercase_slug(temp_config_file, valid_config_dict, bad):
+    valid_config_dict["device_id"] = bad
+    with open(temp_config_file, "w") as f:
+        yaml.dump(valid_config_dict, f)
+    with pytest.raises(ConfigError, match="device_id"):
+        load_config(temp_config_file)
+
+
+def test_flush_writes_a_pending_save_at_once(temp_config_file, valid_config_dict):
+    with open(temp_config_file, "w") as f:
+        yaml.dump(valid_config_dict, f)
+    new = merge_config_update(load_config(temp_config_file), {"poll_interval_s": 3})
+    persistence = Persistence(temp_config_file, debounce_delay_s=60.0)
+    persistence.queue_save(new)
+    persistence.flush()
+    assert load_config(temp_config_file).control.poll_interval_s == 3
+    persistence.flush()  # nothing pending: harmless
+
+
+# --- saves are serialised, and failures are throttled ------------------------------------------------
+
+
+def test_flush_waits_for_a_save_that_is_already_writing(temp_config_file, valid_config_dict, monkeypatch):
+    import threading
+
+    with open(temp_config_file, "w") as f:
+        yaml.dump(valid_config_dict, f)
+    new = merge_config_update(load_config(temp_config_file), {"poll_interval_s": 4})
+    persistence = Persistence(temp_config_file, debounce_delay_s=60.0)
+    writing, release = threading.Event(), threading.Event()
+    real_dump = yaml.dump
+
+    def slow_dump(*args, **kwargs):
+        writing.set()
+        release.wait(5)
+        return real_dump(*args, **kwargs)
+
+    monkeypatch.setattr("app.config.yaml.dump", slow_dump)
+    persistence.queue_save(new)
+    timer_save = threading.Thread(target=persistence._do_save)  # what the debounce timer runs
+    timer_save.start()
+    assert writing.wait(5)
+    flushed = threading.Event()
+    flusher = threading.Thread(target=lambda: (persistence.flush(), flushed.set()))
+    flusher.start()
+    assert not flushed.wait(0.3), "flush returned while a save was still writing"
+    release.set()
+    assert flushed.wait(5)
+    timer_save.join()
+    assert load_config(temp_config_file).control.poll_interval_s == 4
+
+
+def test_repeated_save_failures_log_one_line_and_one_recovery(tmp_path, valid_config_dict, caplog):
+    path = tmp_path / "missing-dir" / "config.yaml"  # unwritable: the directory does not exist
+    config = merge_config_update(load_config(_write(tmp_path, valid_config_dict)), {"poll_interval_s": 6})
+    persistence = Persistence(str(path), debounce_delay_s=0.0)
+    with caplog.at_level(logging.WARNING, logger="app.config"):
+        for _ in range(200):
+            persistence._pending_config = config
+            persistence._do_save()
+    assert len([r for r in caplog.records if "Failed to persist" in r.getMessage()]) == 1
+
+
+def _write(tmp_path, data):
+    path = tmp_path / "c.yaml"
+    path.write_text(yaml.dump(data))
+    return str(path)

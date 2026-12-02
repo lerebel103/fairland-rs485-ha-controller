@@ -129,14 +129,18 @@ class ModbusClient:
                 # Serial RTU mode
                 self._connector = lambda: open_serial_client(serial_port, baudrate, parity, bytesize, stopbits, timeout)
             else:
-                # TCP mode
-                self._connector = lambda: open_client(host, port, timeout, framing)
+                # TCP mode: the address is read at each connect, so `reconnect` can change it
+                self._connector = lambda: open_client(self._host, self._port, timeout, framing)
 
+        self._serial = bool(serial_port)
+        self._host = host
+        self._port = port
         self._sleep = sleep
         self._monotonic = monotonic
         self._now = now
 
         self._lock = asyncio.Lock()
+        self._address_changes = 0  # counts `reconnect` calls; a poll pass spanning one is discarded
         self._client: ModbusLink | None = None
         self._last_end: float | None = None
         self._next_attempt_at = 0.0
@@ -155,6 +159,24 @@ class ModbusClient:
     def close(self) -> None:
         self._drop()
 
+    async def reconnect(self, host: str, port: int) -> None:
+        """Switch a TCP client to a new gateway address (spec C6); ValueError for a serial client.
+
+        Waits for the request in flight, closes the link and sets the address. The next read
+        connects to it at once; failures to connect back off as usual. Unit id, framing and
+        write rules are untouched, and a request is never sent to the old address afterwards.
+        """
+        if self._serial:
+            raise ValueError("a serial client has no gateway address to change")
+        async with self._lock:
+            self._drop()
+            self._address_changes += 1
+            self._host = host
+            self._port = port
+            self._next_attempt_at = 0.0
+            self._backoff_s = BACKOFF_START_S
+            self._unproven = False
+
     # ---- reads ---------------------------------------------------------------------------
 
     async def read_block(self, block: BlockDef) -> BlockResult:
@@ -170,10 +192,15 @@ class ModbusClient:
             return await self._read_locked(_spec(block))
 
     async def poll(self) -> PollSnapshot:
-        """Read every block of the poll plan, in order, and return what answered cleanly."""
+        """Read every block of the poll plan, in order, and return what answered cleanly.
+
+        A `reconnect` during the pass makes the whole pass void: its readings came from two
+        gateways, so none is returned and the rest of the pass is not read.
+        """
         taken_at = self._now()
         async with self._lock:
             self._flush_stale_stream()
+        changes = self._address_changes
         results: list[BlockResult] = []
         lost = False
         for block in self._profile.poll_blocks:
@@ -182,9 +209,14 @@ class ModbusClient:
                 results.append(_failed(spec, FailReason.CONNECTION_LOST))
                 continue
             async with self._lock:
-                result = await self._read_locked(spec)
+                if self._address_changes != changes:
+                    result = _failed(spec, FailReason.CONNECTION_LOST)
+                else:
+                    result = await self._read_locked(spec)
             lost = result.reason is FailReason.CONNECTION_LOST
             results.append(result)
+        if self._address_changes != changes:
+            results = [_failed(_spec(block), FailReason.CONNECTION_LOST) for block in self._profile.poll_blocks]
         return self._snapshot(results, taken_at)
 
     def _snapshot(self, results: list[BlockResult], taken_at: datetime) -> PollSnapshot:

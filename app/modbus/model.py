@@ -98,6 +98,7 @@ class Fault:
     code: str
     description: str
     kind: FaultKind = FaultKind.FAILURE
+    short: str = ""  # one or two words for the Home Assistant text sensor
 
 
 @dataclass(frozen=True, slots=True)
