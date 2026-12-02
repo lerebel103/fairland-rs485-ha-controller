@@ -153,7 +153,7 @@ States with a defined set of values SHALL be `enum` sensors whose options come f
 #### Scenario: 6.7
 
 - **WHEN** one or more fault bits are set
-- **THEN** the fault description sensor SHALL show the profile's short name (one or two words, for example `no flow`) of every active fault, lowest address first, joined with `, `.
+- **THEN** the fault description sensor SHALL show the profile's short name (one or two words, for example `no flow`) of every active fault, lowest address first, joined with `, `. The text SHALL NOT exceed 255 characters, Home Assistant's state limit: when the full list is longer it SHALL show as many whole names as fit followed by `, +N more`, and the attributes topic SHALL still list every active fault.
 
 ### Requirement: Binary sensors (P7)
 

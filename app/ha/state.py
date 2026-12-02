@@ -130,11 +130,24 @@ def _enum_payload(profile: BoardProfile, key: str, value: float | int | bool) ->
     return slug(name) if name is not None else None
 
 
-def _fault_text(faults: list[Fault]) -> str:
-    """Short names of the active faults, lowest address first, or `No fault`."""
+MAX_STATE_CHARS = 255  # Home Assistant rejects a state longer than this
+
+
+def _fault_text(faults: list[Fault], limit: int = MAX_STATE_CHARS) -> str:
+    """Short names of the active faults, lowest address first, or `No fault`.
+
+    Kept within Home Assistant's state limit: whole names that fit, then `+N more`. The complete
+    list is always in the fault attributes.
+    """
     if not faults:
         return "No fault"
-    return ", ".join(f.short or f.description for f in faults)
+    names = [f.short or f.description for f in faults]
+    for shown in range(len(names), 0, -1):
+        hidden = len(names) - shown
+        text = ", ".join(names[:shown]) + (f", +{hidden} more" if hidden else "")
+        if len(text) <= limit:
+            return text
+    return names[0][: limit - 1] + "\u2026"  # a single name longer than the limit
 
 
 def _fault_messages(node: str, snap: PollSnapshot) -> list[Message]:

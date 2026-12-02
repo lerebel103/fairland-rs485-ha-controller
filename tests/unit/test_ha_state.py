@@ -7,6 +7,7 @@ import math
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta, timezone
 
+import pytest
 from hypothesis import given
 from hypothesis import strategies as st
 
@@ -404,3 +405,49 @@ def test_availability_message_is_retained():
     off = availability_message(NODE, False)
     assert (on.topic, on.payload, on.retain) == (topics.pump_availability(NODE), "online", True)
     assert (off.payload, off.retain) == ("offline", True)
+
+
+# --- the fault description stays within Home Assistant's 255-character state limit ---
+
+
+@pytest.mark.parametrize("profile", [MWH298, MWH366], ids=lambda p: p.key)
+def test_every_fault_active_fits_the_state_limit_and_the_attributes_keep_them_all(profile):
+    every = tuple(sorted(profile.faults.values(), key=lambda f: f.address))
+    msgs = by_topic(build_state_messages(profile, NODE, with_faults({}, every), DIAG))
+    text = msgs[topics.state_topic(NODE, "sensor", "fault_description")].payload
+    assert 0 < len(text) <= 255
+    attrs = json.loads(msgs[topics.fault_attributes(NODE)].payload)["active_faults"]
+    assert len(attrs) == len(every), "the attributes carry the complete list"
+
+
+def test_a_long_fault_list_is_cut_at_a_name_and_says_how_many_are_hidden():
+    from app.ha.state import _fault_text
+    from app.modbus.model import Fault
+
+    template = next(iter(MWH366.faults.values()))
+    many = [
+        Fault(
+            template.address,
+            f"E{i}",
+            f"Fault number {i} with a fairly long description",
+            template.kind,
+            short=f"Name {i:02d}" * 2,
+        )
+        for i in range(60)
+    ]
+    text = _fault_text(many)
+    assert len(text) <= 255 and text.startswith(many[0].short)
+    assert text.endswith(" more") and "+" in text
+    shown = text.split(", +")[0].split(", ")
+    assert shown == [f.short for f in many[: len(shown)]]
+    hidden = int(text.rsplit("+", 1)[1].split()[0])
+    assert len(shown) + hidden == 60
+
+
+def test_a_single_name_longer_than_the_limit_is_truncated():
+    from app.ha.state import _fault_text
+    from app.modbus.model import Fault
+
+    template = next(iter(MWH366.faults.values()))
+    fault = Fault(template.address, "E1", "x" * 400, template.kind)
+    assert len(_fault_text([fault])) == 255
