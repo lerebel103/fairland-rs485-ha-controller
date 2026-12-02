@@ -16,7 +16,7 @@ from enum import StrEnum
 from typing import Any, Protocol
 
 from pymodbus import FramerType
-from pymodbus.client import AsyncModbusTcpClient
+from pymodbus.client import AsyncModbusSerialClient, AsyncModbusTcpClient
 from pymodbus.exceptions import ConnectionException, ModbusException
 
 from app.modbus.model import BIT_TABLES, Table
@@ -36,7 +36,7 @@ class Framing(StrEnum):
     """How requests are framed on the TCP connection to the gateway."""
 
     TCP = "tcp"  # Modbus TCP (MBAP header); the gateway converts to RTU
-    RTU = "rtu"  # RTU frames with CRC over TCP, for a transparent gateway
+    RTU = "rtu"  # RTU frames with CRC over TCP, for a bridge that passes bytes through
 
 
 _FRAMER: dict[Framing, FramerType] = {Framing.TCP: FramerType.SOCKET, Framing.RTU: FramerType.RTU}
@@ -71,7 +71,6 @@ class BlockResult:
     values: tuple[int, ...] | None = None  # bits as 0/1; set only when outcome is OK
     reason: FailReason | None = None  # set only when outcome is FAILED
     exception_code: int | None = None  # set for REFUSED and for GATEWAY_EXCEPTION
-    repaired: bool = False  # the reply's lost unit-id byte was restored (--restore-unit-id)
     unconfirmed: bool = False  # order-matched reply after a timeout in this run: it may answer an earlier request
 
 
@@ -92,16 +91,14 @@ async def open_client(
     port: int,
     timeout: float,
     framing: Framing = Framing.TCP,
-    trace_packet: Callable[[bool, bytes], bytes] | None = None,
 ) -> ReadClient:
     """Connect once, with pymodbus' automatic retries and reconnection switched off.
 
     With RTU framing there are no transaction ids; replies are matched by order, which
     is safe because the link sends one request at a time.
     """
-    extra = {"trace_packet": trace_packet} if trace_packet is not None else {}
     client = AsyncModbusTcpClient(
-        host, framer=_FRAMER[framing], port=port, timeout=timeout, retries=0, reconnect_delay=0, **extra
+        host, framer=_FRAMER[framing], port=port, timeout=timeout, retries=0, reconnect_delay=0
     )
     _never_close_on_timeouts(client)
     try:
@@ -115,6 +112,45 @@ async def open_client(
     if not connected:
         client.close()
         raise ConnectionError(f"could not connect to {host}:{port}")
+    return client
+
+
+async def open_serial_client(
+    port: str,
+    baudrate: int = 9600,
+    parity: str = "N",
+    bytesize: int = 8,
+    stopbits: int = 1,
+    timeout: float = 3.0,
+) -> ReadClient:
+    """Connect to a serial RTU device with pymodbus' automatic retries and reconnection switched off.
+
+    RTU frames have no transaction ids; replies are matched by order, which
+    is safe because the link sends one request at a time.
+    """
+    client = AsyncModbusSerialClient(
+        port=port,
+        framer=FramerType.RTU,
+        baudrate=baudrate,
+        parity=parity,
+        bytesize=bytesize,
+        stopbits=stopbits,
+        timeout=timeout,
+        retries=0,
+        reconnect_delay=0,
+    )
+    _never_close_on_timeouts(client)
+    try:
+        connected = await asyncio.wait_for(client.connect(), timeout)
+    except (TimeoutError, OSError, ModbusException) as exc:
+        client.close()
+        raise ConnectionError(f"could not connect to serial port {port}") from exc
+    except BaseException:
+        client.close()
+        raise
+    if not connected:
+        client.close()
+        raise ConnectionError(f"could not connect to serial port {port}")
     return client
 
 
@@ -145,7 +181,6 @@ class ReadOnlyLink:
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         monotonic: Callable[[], float] = time.monotonic,
         should_stop: Callable[[], bool] = lambda: False,
-        repaired_count: Callable[[], int] = lambda: 0,
         order_matched: bool = False,
     ) -> None:
         self._client = client
@@ -155,7 +190,6 @@ class ReadOnlyLink:
         self._sleep = sleep
         self._monotonic = monotonic
         self._should_stop = should_stop
-        self._repaired_count = repaired_count
         self._order_matched = order_matched
         self._timed_out_before = False
         self._last_end: float | None = None
@@ -183,7 +217,6 @@ class ReadOnlyLink:
                     # Interrupted while waiting: an in-flight request may finish, a new one must not start.
                     return BlockResult(spec, Outcome.NOT_ATTEMPTED)
 
-        repaired_before = self._repaired_count()
         result = await self._request(spec)
         self._last_end = self._monotonic()
         if result.outcome is Outcome.OK:
@@ -192,9 +225,8 @@ class ReadOnlyLink:
             # and nothing in the replies shows when that offset ends. So with order matching every
             # ok block after the first timeout of the run is unconfirmed.
             unconfirmed = self._order_matched and self._timed_out_before
-            repaired = self._repaired_count() != repaired_before
-            if unconfirmed or repaired:
-                result = BlockResult(spec, Outcome.OK, values=result.values, repaired=repaired, unconfirmed=unconfirmed)
+            if unconfirmed:
+                result = BlockResult(spec, Outcome.OK, values=result.values, unconfirmed=unconfirmed)
         self._timed_out_before = self._timed_out_before or result.reason is FailReason.NO_REPLY
 
         if result.outcome is Outcome.FAILED and result.reason is not FailReason.CONNECTION_LOST:

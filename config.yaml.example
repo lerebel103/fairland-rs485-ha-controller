@@ -5,14 +5,31 @@ broker:
   username: "ha_user"            # optional
   password: "secret"             # optional
 
-# Modbus TCP gateway wired to the heat pump's RS485 header.
-# The gateway must be in "Modbus TCP to RTU" mode, serial 9600 8N1.
-# Required: host. Others have sensible defaults.
-gateway:
+# Modbus connection: either TCP gateway or serial device (RTU)
+# Choose one of the two modes below and set mode to "tcp" or "serial"
+modbus:
+  # ===== TCP Gateway Mode =====
+  # For use with Modbus TCP gateway wired to heat pump's RS485 header.
+  # Gateway must be in "Modbus TCP to RTU" mode, serial 9600 8N1.
+  mode: "tcp"
   host: "192.168.1.40"
-  port: 4196                     # optional, default 4196 (Waveshare default)
+  port: 502                      # optional, default 502
   unit_id: 1                     # optional, default 1 (range 1-247)
   framing: "auto"                # optional, one of: auto, RTU_OVER_TCP, TCP
+  timeout: 3.0                   # optional, default 3.0 (seconds, above zero)
+
+  # ===== Serial RTU Mode (alternative to TCP) =====
+  # For use with direct USB RS485 adapter connected to heat pump.
+  # Uncomment to use serial mode; comment out TCP fields above.
+  # Under Docker the device must be passed through: start with the serial override,
+  #   docker compose -f docker-compose.yml -f docker-compose.serial.yml up -d
+  # after setting the device path in it (see docker-compose.serial.yml).
+  #mode: "serial"
+  #serial_port: "/dev/ttyUSB0"
+  #baudrate: 9600                # optional, default 9600
+  #parity: "N"                   # optional, one of: N (none), E (even), O (odd), default N
+  #bytesize: 8                   # optional, one of: 7, 8, default 8
+  #stopbits: 1                   # optional, one of: 1, 2, default 1
 
 # Heat pump board profile
 board:

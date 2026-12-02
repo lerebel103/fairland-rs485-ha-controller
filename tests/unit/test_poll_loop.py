@@ -1,0 +1,607 @@
+"""Tests for the poll loop implementation."""
+
+from __future__ import annotations
+
+import asyncio
+from datetime import UTC, datetime
+from unittest.mock import AsyncMock, MagicMock, Mock
+
+import pytest
+
+from app.config import BrokerConfig, Config, ConfigUpdater, ControlConfig, ModbusConfig
+from app.control import PollLoop, QueueFullError
+from app.modbus.client import ModbusClient, PollSnapshot, WriteResult, WriteStatus
+from app.modbus.model import Table
+from app.modbus.readonly_link import BlockResult, BlockSpec, FailReason, Outcome
+from app.state import AppState, ConnectionState, ControlSettings
+
+
+@pytest.fixture
+def config() -> Config:
+    """Create a test config."""
+    return Config(
+        broker=BrokerConfig(host="localhost", port=1883, username=None, password=None),
+        modbus=ModbusConfig(
+            mode="tcp",
+            host="localhost",
+            port=4196,
+            unit_id=1,
+            framing="TCP",
+            timeout=3,
+        ),
+        board_profile_key="mwh366",
+        control=ControlConfig(poll_interval_s=10.0, heating_target_c=28.0, cooling_target_c=20.0),
+    )
+
+
+@pytest.fixture
+def app_state() -> AppState:
+    """Create a test app state."""
+    return AppState(
+        poll_snapshot=None,
+        settings=ControlSettings(poll_interval_s=10.0, heating_target_c=28.0, cooling_target_c=20.0),
+        connection_state=ConnectionState.DISCONNECTED,
+        last_write=None,
+        updated_at=datetime.now(UTC),
+    )
+
+
+@pytest.fixture
+def mock_client() -> AsyncMock:
+    """Create a mock ModbusClient."""
+    return AsyncMock(spec=ModbusClient)
+
+
+@pytest.fixture
+def poll_loop(mock_client, config) -> PollLoop:
+    """Create a poll loop with mocked dependencies and minimal sleep for testing."""
+
+    async def mock_sleep(seconds: float) -> None:
+        await asyncio.sleep(0.001)  # Minimal sleep for testing
+
+    # Create fresh app state for each test
+    app_state = AppState(
+        poll_snapshot=None,
+        settings=ControlSettings(poll_interval_s=10.0, heating_target_c=28.0, cooling_target_c=20.0),
+        connection_state=ConnectionState.DISCONNECTED,
+        last_write=None,
+        updated_at=datetime.now(UTC),
+    )
+
+    return PollLoop(
+        client=mock_client,
+        config=config,
+        state=app_state,
+        config_updater=None,
+        sleep_fn=mock_sleep,
+    )
+
+
+def make_snapshot(values: dict[str, int | bool] | None = None, complete: bool = True) -> PollSnapshot:
+    """Helper to create a PollSnapshot."""
+    if values is None:
+        values = {}
+
+    block_spec = BlockSpec(table=Table.COIL, start=0, count=1, extended=False)
+    if complete:
+        block_result = BlockResult(
+            spec=block_spec,
+            outcome=Outcome.OK,
+            values=(1,),
+        )
+        blocks = (block_result,)
+    else:
+        blocks = (BlockResult(spec=block_spec, outcome=Outcome.FAILED, reason=FailReason.NO_REPLY),)
+
+    return PollSnapshot(
+        values=values,
+        blocks=blocks,
+        taken_at=datetime.now(UTC),
+        complete=complete,
+    )
+
+
+class TestPollCycle:
+    """Tests for core polling cycle."""
+
+    @pytest.mark.asyncio
+    async def test_poll_cycle_completes(self, poll_loop, mock_client):
+        """Test that one poll cycle completes and updates state."""
+        snapshot = make_snapshot({"power": 1, "mode": 2})
+        mock_client.poll.return_value = snapshot
+
+        task = asyncio.create_task(poll_loop.run())
+        await asyncio.sleep(0.1)
+        await poll_loop.stop()
+        await task
+
+        state = poll_loop.get_state()
+        assert state.poll_snapshot is not None
+        assert state.poll_snapshot.complete
+        assert state.connection_state == ConnectionState.CONNECTED
+
+    @pytest.mark.asyncio
+    async def test_partial_poll_results(self, poll_loop, mock_client):
+        """Test that partial poll results (complete=False) are still handled without changing connection state."""
+        snapshot = make_snapshot({"power": 1}, complete=False)
+        mock_client.poll.return_value = snapshot
+
+        task = asyncio.create_task(poll_loop.run())
+        await asyncio.sleep(0.1)
+        await poll_loop.stop()
+        await task
+
+        state = poll_loop.get_state()
+        assert state.poll_snapshot is not None
+        assert not state.poll_snapshot.complete
+        # Partial polls preserve previous connection state (incomplete register coverage, not transport loss)
+        assert state.connection_state == ConnectionState.DISCONNECTED
+
+
+class TestStateImmutability:
+    """Tests for state immutability."""
+
+    @pytest.mark.asyncio
+    async def test_returned_state_is_frozen(self, poll_loop, mock_client):
+        """Test that get_state() returns a frozen copy."""
+        snapshot = make_snapshot()
+        mock_client.poll.return_value = snapshot
+
+        task = asyncio.create_task(poll_loop.run())
+        await asyncio.sleep(0.1)
+        await poll_loop.stop()
+        await task
+
+        state = poll_loop.get_state()
+        # Try to modify the frozen state
+        with pytest.raises(Exception):  # FrozenInstanceError
+            state.connection_state = ConnectionState.DISCONNECTED
+
+
+class TestSubscribers:
+    """Tests for subscriber callbacks."""
+
+    @pytest.mark.asyncio
+    async def test_subscribers_invoked_on_poll(self, poll_loop, mock_client):
+        """Test that subscribers are invoked after a poll."""
+        callback = Mock()
+        poll_loop.on_state_changed(callback)
+
+        snapshot = make_snapshot({"power": 1})
+        mock_client.poll.return_value = snapshot
+
+        task = asyncio.create_task(poll_loop.run())
+        await asyncio.sleep(0.1)
+        await poll_loop.stop()
+        await task
+
+        # Verify callback was invoked at least once
+        callback.assert_called()
+        # Get the last call (which should be a poll cycle)
+        args = callback.call_args[0]
+        old_state, new_state = args
+        assert isinstance(old_state, AppState)
+        assert isinstance(new_state, AppState)
+        # New state should have the updated snapshot
+        assert new_state.poll_snapshot is not None
+        assert new_state.poll_snapshot.values == {"power": 1}
+
+    @pytest.mark.asyncio
+    async def test_multiple_subscribers_all_invoked(self, poll_loop, mock_client):
+        """Test that all registered subscribers are invoked."""
+        callback1 = Mock()
+        callback2 = Mock()
+        callback3 = Mock()
+        poll_loop.on_state_changed(callback1)
+        poll_loop.on_state_changed(callback2)
+        poll_loop.on_state_changed(callback3)
+
+        snapshot = make_snapshot()
+        mock_client.poll.return_value = snapshot
+
+        task = asyncio.create_task(poll_loop.run())
+        await asyncio.sleep(0.1)
+        await poll_loop.stop()
+        await task
+
+        callback1.assert_called()
+        callback2.assert_called()
+        callback3.assert_called()
+
+    @pytest.mark.asyncio
+    async def test_callback_exception_does_not_stop_loop(self, poll_loop, mock_client):
+        """Test that if one callback raises, others are still invoked."""
+        callback1 = Mock(side_effect=RuntimeError("Test error"))
+        callback2 = Mock()
+        poll_loop.on_state_changed(callback1)
+        poll_loop.on_state_changed(callback2)
+
+        snapshot = make_snapshot()
+        mock_client.poll.return_value = snapshot
+
+        task = asyncio.create_task(poll_loop.run())
+        await asyncio.sleep(0.1)
+        await poll_loop.stop()
+        await task
+
+        callback1.assert_called()
+        callback2.assert_called()
+
+
+class TestCommandQueue:
+    """Tests for command enqueueing and processing."""
+
+    def test_enqueue_command(self, poll_loop):
+        """Test that a command can be enqueued."""
+        poll_loop.enqueue_command("power", 1)
+        assert len(poll_loop._command_queue) == 1
+
+    def test_queue_full_raises_error(self, poll_loop):
+        """Test that enqueueing to a full queue raises QueueFullError."""
+        for i in range(100):
+            poll_loop.enqueue_command("register", i % 2)
+
+        with pytest.raises(QueueFullError):
+            poll_loop.enqueue_command("register", 1)
+
+    @pytest.mark.asyncio
+    async def test_write_application(self, poll_loop, mock_client):
+        """Test that queued commands trigger client.write() calls."""
+        poll_loop.enqueue_command("power", 1)
+
+        poll_snapshot = make_snapshot()
+        mock_client.poll.return_value = poll_snapshot
+
+        write_result = WriteResult(
+            key="power",
+            status=WriteStatus.CONFIRMED,
+            written=1,
+            read_back=1,
+        )
+        mock_client.write.return_value = write_result
+
+        task = asyncio.create_task(poll_loop.run())
+        await asyncio.sleep(0.1)
+        await poll_loop.stop()
+        await task
+
+        mock_client.write.assert_called_once_with("power", 1)
+        state = poll_loop.get_state()
+        assert state.last_write is not None
+        assert state.last_write.result == "confirmed"
+
+    @pytest.mark.asyncio
+    async def test_multiple_writes_per_cycle(self, poll_loop, mock_client):
+        """Test that all queued commands are applied in one cycle."""
+        poll_loop.enqueue_command("power", 1)
+        poll_loop.enqueue_command("mode", 2)
+        poll_loop.enqueue_command("setpoint", 28)
+
+        poll_snapshot = make_snapshot()
+        mock_client.poll.return_value = poll_snapshot
+
+        write_result = WriteResult(
+            key="power",
+            status=WriteStatus.CONFIRMED,
+            written=1,
+            read_back=1,
+        )
+        mock_client.write.return_value = write_result
+
+        task = asyncio.create_task(poll_loop.run())
+        await asyncio.sleep(0.1)
+        await poll_loop.stop()
+        await task
+
+        assert mock_client.write.call_count == 3
+
+    @pytest.mark.asyncio
+    async def test_write_failure_recorded(self, poll_loop, mock_client):
+        """Test that write failures are recorded in state."""
+        poll_loop.enqueue_command("power", 1)
+
+        poll_snapshot = make_snapshot()
+        mock_client.poll.return_value = poll_snapshot
+
+        write_result = WriteResult(
+            key="power",
+            status=WriteStatus.FAILED,
+            written=1,
+            reason="gateway_error",
+        )
+        mock_client.write.return_value = write_result
+
+        task = asyncio.create_task(poll_loop.run())
+        await asyncio.sleep(0.1)
+        await poll_loop.stop()
+        await task
+
+        state = poll_loop.get_state()
+        assert state.last_write is not None
+        assert state.last_write.result == "failed"
+
+
+class TestGracefulShutdown:
+    """Tests for graceful shutdown."""
+
+    @pytest.mark.asyncio
+    async def test_graceful_shutdown(self, poll_loop, mock_client):
+        """Test that stop() shuts down cleanly."""
+        snapshot = make_snapshot()
+        mock_client.poll.return_value = snapshot
+
+        task = asyncio.create_task(poll_loop.run())
+        await asyncio.sleep(0.1)
+        await poll_loop.stop()
+        await task
+
+        assert poll_loop._shutdown
+
+    @pytest.mark.asyncio
+    async def test_shutdown_drains_queue(self, poll_loop, mock_client):
+        """Test that queued commands are discarded on shutdown."""
+        poll_loop.enqueue_command("power", 1)
+        poll_loop.enqueue_command("mode", 2)
+
+        snapshot = make_snapshot()
+        mock_client.poll.return_value = snapshot
+
+        task = asyncio.create_task(poll_loop.run())
+        await asyncio.sleep(0.0001)  # Minimal wait to let loop start, not poll
+        await poll_loop.stop()
+        await task
+
+        # Queue should be empty (drained)
+        assert len(poll_loop._command_queue) == 0
+
+
+class TestErrorHandling:
+    """Tests for error handling."""
+
+    @pytest.mark.asyncio
+    async def test_poll_exception_logged_and_continues(self, poll_loop, mock_client):
+        """Test that poll exceptions are caught and logged."""
+        mock_client.poll.side_effect = RuntimeError("Connection error")
+
+        callback = Mock()
+        poll_loop.on_state_changed(callback)
+
+        task = asyncio.create_task(poll_loop.run())
+        await asyncio.sleep(0.2)
+        await poll_loop.stop()
+        await task
+
+        assert poll_loop._shutdown
+
+
+class TestConfigUpdates:
+    """Tests for config update handling."""
+
+    def test_config_update_callback(self, mock_client, app_state):
+        """Test that config updates change poll interval."""
+        config_updater = ConfigUpdater()
+        poll_loop = PollLoop(
+            client=mock_client,
+            config=MagicMock(spec=Config),
+            state=app_state,
+            config_updater=config_updater,
+        )
+
+        poll_loop._poll_interval_s = 10.0
+
+        new_config = MagicMock(spec=Config)
+        new_config.control.poll_interval_s = 15.0
+
+        old_config = poll_loop._config
+        poll_loop._on_config_update(old_config, new_config)
+
+        assert poll_loop._poll_interval_s == 15.0
+
+
+# ---- review of 2026-12-02: shutdown during I/O, error notification, link loss, concurrent updates ----
+
+
+class GatedClient:
+    """A client whose poll and write can be held open until the test releases them."""
+
+    def __init__(self, snapshot=None, hang=False):
+        self.snapshot = snapshot or make_snapshot()
+        self.connected = True
+        self.closed = 0
+        self.polls = 0
+        self.writes: list[tuple[str, int | bool]] = []
+        self.hang = hang
+        self.poll_gate: asyncio.Event | None = None
+        self.write_gate: asyncio.Event | None = None
+        self.in_poll = asyncio.Event()
+        self.in_write = asyncio.Event()
+        self.poll_error: Exception | None = None
+
+    async def poll(self):
+        self.polls += 1
+        self.in_poll.set()
+        if self.hang:
+            await asyncio.Event().wait()
+        if self.poll_gate is not None:
+            await self.poll_gate.wait()
+        if self.poll_error is not None:
+            raise self.poll_error
+        return self.snapshot
+
+    async def write(self, key, value):
+        self.writes.append((key, value))
+        self.in_write.set()
+        if self.write_gate is not None:
+            await self.write_gate.wait()
+            self.write_gate = None
+        return WriteResult(key=key, status=WriteStatus.CONFIRMED, written=int(value), read_back=int(value))
+
+    def close(self):
+        self.closed += 1
+        self.connected = False
+
+
+async def fast_sleep(seconds: float) -> None:
+    await asyncio.sleep(0.001)
+
+
+def make_loop(client, config, state=None, **kw) -> PollLoop:
+    state = state or AppState(
+        poll_snapshot=None,
+        settings=ControlSettings(poll_interval_s=10.0, heating_target_c=28.0, cooling_target_c=20.0),
+        connection_state=ConnectionState.DISCONNECTED,
+        last_write=None,
+        updated_at=datetime.now(UTC),
+    )
+    kw.setdefault("sleep_fn", fast_sleep)
+    return PollLoop(client=client, config=config, state=state, **kw)
+
+
+def with_interval(config: Config, seconds: float) -> Config:
+    from dataclasses import replace
+
+    return replace(config, control=replace(config.control, poll_interval_s=seconds))
+
+
+class TestShutdownDuringIO:
+    async def test_stop_wakes_the_idle_wait_without_polling(self, config):
+        client = GatedClient()
+        loop = make_loop(client, config, sleep_fn=asyncio.sleep)  # a real 10 s interval
+        task = asyncio.create_task(loop.run())
+        await asyncio.sleep(0.01)
+        started = asyncio.get_running_loop().time()
+        await loop.stop()
+        await task
+        assert asyncio.get_running_loop().time() - started < 1.0
+        assert client.polls == 0 and client.closed == 0
+
+    async def test_stop_lets_an_active_poll_finish(self, config):
+        client = GatedClient()
+        client.poll_gate = asyncio.Event()
+        loop = make_loop(client, config)
+        task = asyncio.create_task(loop.run())
+        await client.in_poll.wait()
+        stopping = asyncio.create_task(loop.stop())
+        await asyncio.sleep(0.02)
+        assert not stopping.done(), "stop() must wait for the active poll, not cancel it"
+        client.poll_gate.set()
+        await stopping
+        await task
+        assert loop.get_state().poll_snapshot is client.snapshot
+        assert client.polls == 1 and client.closed == 0
+
+    async def test_stop_lets_an_active_write_finish_and_records_it(self, config):
+        client = GatedClient()
+        client.write_gate = asyncio.Event()
+        loop = make_loop(client, config)
+        loop.enqueue_command("power_mode", 1)
+        task = asyncio.create_task(loop.run())
+        await client.in_write.wait()
+        stopping = asyncio.create_task(loop.stop())
+        await asyncio.sleep(0.02)
+        assert not stopping.done(), "stop() must wait for the active write and its read-back"
+        client.write_gate.set()
+        await stopping
+        await task
+        last = loop.get_state().last_write
+        assert last is not None and (last.key, last.attempted_value, last.result) == (
+            "power_mode",
+            1,
+            WriteStatus.CONFIRMED,
+        )
+        assert client.closed == 0
+
+    async def test_io_that_outlasts_the_timeout_is_cancelled_and_the_connection_closed(self, config):
+        client = GatedClient(hang=True)
+        loop = make_loop(client, config, stop_timeout_s=0.05)
+        task = asyncio.create_task(loop.run())
+        await client.in_poll.wait()
+        await loop.stop()
+        assert task.done()
+        assert client.closed == 1
+
+
+class TestErrorNotification:
+    async def test_a_poll_exception_is_published_to_subscribers(self, config):
+        client = GatedClient()
+        client.poll_error = RuntimeError("bus down")
+        loop = make_loop(client, config)
+        seen: list[tuple[int, int]] = []
+        loop.on_state_changed(lambda old, new: seen.append((old.poll_error_count, new.poll_error_count)))
+        task = asyncio.create_task(loop.run())
+        await asyncio.sleep(0.05)
+        await loop.stop()
+        await task
+        assert seen and seen[0] == (0, 1)
+        assert all(new == old + 1 for old, new in seen)
+
+
+class TestConnectionState:
+    def connected_state(self):
+        return AppState(
+            poll_snapshot=None,
+            settings=ControlSettings(poll_interval_s=10.0, heating_target_c=28.0, cooling_target_c=20.0),
+            connection_state=ConnectionState.CONNECTED,
+            last_write=None,
+            updated_at=datetime.now(UTC),
+        )
+
+    async def run_one_poll(self, loop, client):
+        task = asyncio.create_task(loop.run())
+        await client.in_poll.wait()
+        await asyncio.sleep(0.01)
+        await loop.stop()
+        await task
+
+    async def test_a_lost_connection_after_a_good_poll_is_failed(self, config):
+        client = GatedClient(snapshot=make_snapshot(complete=False))
+        client.connected = False  # the client returns failed blocks, it does not raise
+        loop = make_loop(client, config, state=self.connected_state())
+        await self.run_one_poll(loop, client)
+        assert loop.get_state().connection_state == ConnectionState.FAILED
+
+    async def test_an_incomplete_poll_on_a_live_connection_keeps_the_state(self, config):
+        client = GatedClient(snapshot=make_snapshot(complete=False))
+        loop = make_loop(client, config, state=self.connected_state())
+        await self.run_one_poll(loop, client)
+        assert loop.get_state().connection_state == ConnectionState.CONNECTED
+
+
+class TestUpdatesDuringWrites:
+    async def test_a_config_update_during_a_write_is_kept(self, config):
+        client = GatedClient()
+        client.write_gate = asyncio.Event()
+        updater = ConfigUpdater()
+        loop = make_loop(client, config, config_updater=updater)
+        loop.enqueue_command("power_mode", 1)
+        task = asyncio.create_task(loop.run())
+        await client.in_write.wait()
+        updater.update_config(with_interval(config, 15.0))
+        client.write_gate.set()
+        await asyncio.sleep(0.01)
+        await loop.stop()
+        await task
+        state = loop.get_state()
+        assert state.settings.poll_interval_s == 15.0
+        assert state.last_write is not None and state.last_write.key == "power_mode"
+
+    async def test_a_config_update_made_by_a_subscriber_is_kept(self, config):
+        client = GatedClient()
+        updater = ConfigUpdater()
+        loop = make_loop(client, config, config_updater=updater)
+
+        def on_change(old, new):
+            if new.last_write is not None and new.last_write.key == "power_mode":
+                updater.update_config(with_interval(config, 20.0))
+
+        loop.on_state_changed(on_change)
+        loop.enqueue_command("power_mode", 1)
+        loop.enqueue_command("power", True)
+        task = asyncio.create_task(loop.run())
+        await asyncio.sleep(0.05)
+        await loop.stop()
+        await task
+        state = loop.get_state()
+        assert state.settings.poll_interval_s == 20.0
+        assert state.last_write is not None and state.last_write.key == "power"
+        assert client.writes == [("power_mode", 1), ("power", True)]

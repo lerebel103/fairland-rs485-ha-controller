@@ -32,7 +32,7 @@ The probe SHALL connect to the gateway from command-line arguments alone, with n
 
 #### Scenario: 1.2
 - **WHEN** the probe runs
-- **THEN** the system SHALL accept the TCP port, the Modbus unit id and the reply timeout as optional command-line arguments, defaulting to port 4196, the selected board's default unit id and a timeout of 3 seconds, and SHALL accept the framing (`tcp` or `rtu`) as an optional command-line argument, defaulting to `tcp`, and the keep-going (Requirement 5.7) and restore-unit-id (Requirement 3.9) flags.
+- **THEN** the system SHALL accept the TCP port, the Modbus unit id and the reply timeout as optional command-line arguments, defaulting to port 4196, the selected board's default unit id and a timeout of 3 seconds, and SHALL accept the framing (`tcp` or `rtu`) as an optional command-line argument, defaulting to `tcp`, and the keep-going flag (Requirement 5.7).
 
 #### Scenario: 1.3
 - **WHEN** the port is outside 1–65535, the unit id is outside the selected board's unit id range, or the timeout is outside 0.5–30 seconds
@@ -71,6 +71,8 @@ The probe SHALL be unable to change anything on the pump.
 
 ### Requirement: Bus rules (R3)
 The probe SHALL follow the selected board's bus rules for read shapes, first addresses, spacing and one request at a time.
+Scenarios 3.9 and 3.10 (restoring a lost unit id byte) were removed on 2026-12-02. The other numbers are unchanged.
+
 
 #### Scenario: 3.1
 - **WHEN** the probe runs
@@ -95,14 +97,6 @@ The probe SHALL follow the selected board's bus rules for read shapes, first add
 #### Scenario: 3.8
 - **WHEN** the probe runs with `rtu` framing
 - **THEN** the system SHALL send Modbus RTU frames (unit id, PDU and CRC) over the TCP connection, for a gateway that passes bytes through unchanged, and SHALL match each reply to its request by order. Order matching is unambiguous only when the previous request was answered; Requirement 3.11 covers the block after a timeout.
-
-#### Scenario: 3.9
-- **WHEN** the probe runs with `rtu` framing and the restore-unit-id flag, and a reply is one byte short
-- **THEN** the system SHALL prepend the request's unit id and accept the reply only if the restored frame has the request's function code (or its exception code), the byte count the request implies and a valid CRC, SHALL otherwise treat the reply as it would without the flag, and SHALL mark every block accepted this way as repaired in the report and the transcript.
-
-#### Scenario: 3.10
-- **WHEN** the restore-unit-id flag is given without `rtu` framing
-- **THEN** the system SHALL exit with status 2 and a message naming both options, without opening a connection.
 
 #### Scenario: 3.6
 - **WHEN** a block's outcome is failed for any reason other than connection lost
@@ -249,7 +243,7 @@ The probe SHALL save the run as a machine-readable transcript that contains no s
 
 #### Scenario: 8.1
 - **WHEN** an output path is given
-- **THEN** the system SHALL write a JSON transcript to that path containing exactly: a transcript format version of 2, the probe version, the board key, the start time in UTC, the port, unit id and timeout, whether the extended flag was set, how the run ended (complete, aborted after consecutive failures, aborted on connection loss, or interrupted), and for every block in the run its table, first address, count, whether it is extended, outcome, failure reason or exception code if any, whether it was repaired (Requirement 3.9), whether it is unconfirmed (Requirement 3.11), and raw values.
+- **THEN** the system SHALL write a JSON transcript to that path containing exactly: a transcript format version of 3, the probe version, the board key, the start time in UTC, the port, unit id and timeout, whether the extended flag was set, how the run ended (complete, aborted after consecutive failures, aborted on connection loss, or interrupted), and for every block in the run its table, first address, count, whether it is extended, outcome, failure reason or exception code if any, whether it is unconfirmed (Requirement 3.11), and raw values.
 
 #### Scenario: 8.2
 - **WHEN** the probe runs

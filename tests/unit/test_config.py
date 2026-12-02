@@ -24,7 +24,7 @@ def valid_config_dict():
     """Standard valid config dictionary."""
     return {
         "broker": {"host": "192.168.1.10", "port": 1883, "username": "user", "password": "pass"},
-        "gateway": {"host": "192.168.1.40", "port": 4196, "unit_id": 1, "framing": "auto"},
+        "modbus": {"mode": "tcp", "host": "192.168.1.40", "port": 502, "unit_id": 1, "framing": "auto"},
         "board": {"profile": "mwh366"},
         "control": {"poll_interval_s": 10, "heating_target_c": 28, "cooling_target_c": 20},
     }
@@ -38,7 +38,7 @@ def test_load_config_file_not_found():
 
 def test_load_config_missing_broker_host(temp_config_file):
     """Test that ConfigError is raised for missing broker host."""
-    config = {"gateway": {"host": "1.2.3.4"}}
+    config = {"modbus": {"mode": "tcp", "host": "1.2.3.4"}}
     with open(temp_config_file, "w") as f:
         yaml.dump(config, f)
 
@@ -47,12 +47,12 @@ def test_load_config_missing_broker_host(temp_config_file):
 
 
 def test_load_config_missing_gateway_host(temp_config_file):
-    """Test that ConfigError is raised for missing gateway host."""
+    """Test that ConfigError is raised for missing modbus host in tcp mode."""
     config = {"broker": {"host": "1.2.3.4"}}
     with open(temp_config_file, "w") as f:
         yaml.dump(config, f)
 
-    with pytest.raises(ConfigError, match="gateway.host"):
+    with pytest.raises(ConfigError, match="modbus.host"):
         load_config(temp_config_file)
 
 
@@ -69,7 +69,7 @@ def test_load_config_invalid_broker_port(temp_config_file):
     """Test that ConfigError is raised for invalid broker port."""
     config = {
         "broker": {"host": "1.2.3.4", "port": 999999},
-        "gateway": {"host": "2.3.4.5"},
+        "modbus": {"mode": "tcp", "host": "2.3.4.5"},
     }
     with open(temp_config_file, "w") as f:
         yaml.dump(config, f)
@@ -79,15 +79,15 @@ def test_load_config_invalid_broker_port(temp_config_file):
 
 
 def test_load_config_invalid_gateway_port(temp_config_file):
-    """Test that ConfigError is raised for invalid gateway port."""
+    """Test that ConfigError is raised for invalid modbus port."""
     config = {
         "broker": {"host": "1.2.3.4"},
-        "gateway": {"host": "2.3.4.5", "port": 0},
+        "modbus": {"mode": "tcp", "host": "2.3.4.5", "port": 0},
     }
     with open(temp_config_file, "w") as f:
         yaml.dump(config, f)
 
-    with pytest.raises(ConfigError, match="gateway.port"):
+    with pytest.raises(ConfigError, match="modbus.port"):
         load_config(temp_config_file)
 
 
@@ -95,7 +95,7 @@ def test_load_config_invalid_profile(temp_config_file):
     """Test that ConfigError is raised for unknown board profile."""
     config = {
         "broker": {"host": "1.2.3.4"},
-        "gateway": {"host": "2.3.4.5"},
+        "modbus": {"mode": "tcp", "host": "2.3.4.5"},
         "board": {"profile": "unknown_board"},
     }
     with open(temp_config_file, "w") as f:
@@ -109,7 +109,7 @@ def test_load_config_invalid_framing(temp_config_file):
     """Test that ConfigError is raised for invalid framing."""
     config = {
         "broker": {"host": "1.2.3.4"},
-        "gateway": {"host": "2.3.4.5", "framing": "invalid_framing"},
+        "modbus": {"mode": "tcp", "host": "2.3.4.5", "framing": "invalid_framing"},
     }
     with open(temp_config_file, "w") as f:
         yaml.dump(config, f)
@@ -122,7 +122,7 @@ def test_load_config_invalid_poll_interval(temp_config_file):
     """Test that ConfigError is raised for invalid poll interval."""
     config = {
         "broker": {"host": "1.2.3.4"},
-        "gateway": {"host": "2.3.4.5"},
+        "modbus": {"mode": "tcp", "host": "2.3.4.5"},
         "control": {"poll_interval_s": 0},
     }
     with open(temp_config_file, "w") as f:
@@ -136,7 +136,7 @@ def test_load_config_defaults(temp_config_file):
     """Test that all defaults are present when omitted from file."""
     config = {
         "broker": {"host": "1.2.3.4"},
-        "gateway": {"host": "2.3.4.5"},
+        "modbus": {"host": "2.3.4.5"},
     }
     with open(temp_config_file, "w") as f:
         yaml.dump(config, f)
@@ -144,9 +144,9 @@ def test_load_config_defaults(temp_config_file):
     result = load_config(temp_config_file)
 
     assert result.broker.port == 1883
-    assert result.gateway.port == 4196
-    assert result.gateway.unit_id == 1
-    assert result.gateway.framing == Framing.AUTO
+    assert result.modbus.port == 502
+    assert result.modbus.unit_id == 1
+    assert result.modbus.framing == Framing.AUTO
     assert result.board_profile_key == "mwh366"
     assert result.control.poll_interval_s == 10
 
@@ -162,9 +162,9 @@ def test_load_config_valid(temp_config_file, valid_config_dict):
     assert result.broker.port == 1883
     assert result.broker.username == "user"
     assert result.broker.password == "pass"
-    assert result.gateway.host == "192.168.1.40"
-    assert result.gateway.port == 4196
-    assert result.gateway.unit_id == 1
+    assert result.modbus.host == "192.168.1.40"
+    assert result.modbus.port == 502
+    assert result.modbus.unit_id == 1
     assert result.board_profile_key == "mwh366"
     assert result.control.poll_interval_s == 10
 
@@ -195,12 +195,12 @@ def test_config_deep_copy_independence():
     """Test that config copies are independent."""
     import copy
 
-    from app.config import BrokerConfig, ControlConfig, GatewayConfig
+    from app.config import BrokerConfig, ControlConfig, ModbusConfig
 
     broker = BrokerConfig(host="1.2.3.4", port=1883, username=None, password=None)
-    gateway = GatewayConfig(host="2.3.4.5", port=4196, unit_id=1, framing="auto")
+    gateway = ModbusConfig(mode="tcp", host="2.3.4.5", port=502, unit_id=1, framing="auto")
     control = ControlConfig(poll_interval_s=10, heating_target_c=28, cooling_target_c=20)
-    config1 = Config(broker=broker, gateway=gateway, board_profile_key="mwh366", control=control)
+    config1 = Config(broker=broker, modbus=gateway, board_profile_key="mwh366", control=control)
 
     config2 = copy.deepcopy(config1)
 
@@ -381,7 +381,7 @@ def test_config_updater_register_callback():
 
 def test_config_updater_invoke_callbacks():
     """Test that callbacks are invoked on update."""
-    from app.config import BrokerConfig, ControlConfig, GatewayConfig
+    from app.config import BrokerConfig, ControlConfig, ModbusConfig
 
     updater = ConfigUpdater()
 
@@ -393,12 +393,12 @@ def test_config_updater_invoke_callbacks():
     updater.register_callback(callback)
 
     broker = BrokerConfig(host="1.2.3.4", port=1883, username=None, password=None)
-    gateway = GatewayConfig(host="2.3.4.5", port=4196, unit_id=1, framing="auto")
+    gateway = ModbusConfig(mode="tcp", host="2.3.4.5", port=502, unit_id=1, framing="auto")
     control = ControlConfig(poll_interval_s=10, heating_target_c=28, cooling_target_c=20)
-    config1 = Config(broker=broker, gateway=gateway, board_profile_key="mwh366", control=control)
+    config1 = Config(broker=broker, modbus=gateway, board_profile_key="mwh366", control=control)
 
     control2 = ControlConfig(poll_interval_s=15, heating_target_c=28, cooling_target_c=20)
-    config2 = Config(broker=broker, gateway=gateway, board_profile_key="mwh366", control=control2)
+    config2 = Config(broker=broker, modbus=gateway, board_profile_key="mwh366", control=control2)
 
     updater.update_config(config1)
     updater.update_config(config2)
@@ -411,7 +411,7 @@ def test_config_updater_invoke_callbacks():
 
 def test_config_updater_callbacks_receive_correct_values():
     """Test that callbacks receive correct old and new values."""
-    from app.config import BrokerConfig, ControlConfig, GatewayConfig
+    from app.config import BrokerConfig, ControlConfig, ModbusConfig
 
     updater = ConfigUpdater()
 
@@ -428,14 +428,14 @@ def test_config_updater_callbacks_receive_correct_values():
     updater.register_callback(callback)
 
     broker = BrokerConfig(host="1.2.3.4", port=1883, username=None, password=None)
-    gateway = GatewayConfig(host="2.3.4.5", port=4196, unit_id=1, framing="auto")
+    gateway = ModbusConfig(mode="tcp", host="2.3.4.5", port=502, unit_id=1, framing="auto")
 
     control1 = ControlConfig(poll_interval_s=10, heating_target_c=28, cooling_target_c=20)
-    config1 = Config(broker=broker, gateway=gateway, board_profile_key="mwh366", control=control1)
+    config1 = Config(broker=broker, modbus=gateway, board_profile_key="mwh366", control=control1)
     updater.update_config(config1)
 
     control2 = ControlConfig(poll_interval_s=20, heating_target_c=28, cooling_target_c=20)
-    config2 = Config(broker=broker, gateway=gateway, board_profile_key="mwh366", control=control2)
+    config2 = Config(broker=broker, modbus=gateway, board_profile_key="mwh366", control=control2)
     updater.update_config(config2)
 
     assert len(received) == 1
@@ -445,7 +445,7 @@ def test_config_updater_callbacks_receive_correct_values():
 
 def test_config_updater_all_callbacks_invoked():
     """Test that all registered callbacks are invoked."""
-    from app.config import BrokerConfig, ControlConfig, GatewayConfig
+    from app.config import BrokerConfig, ControlConfig, ModbusConfig
 
     updater = ConfigUpdater()
 
@@ -465,13 +465,13 @@ def test_config_updater_all_callbacks_invoked():
     updater.register_callback(callback3)
 
     broker = BrokerConfig(host="1.2.3.4", port=1883, username=None, password=None)
-    gateway = GatewayConfig(host="2.3.4.5", port=4196, unit_id=1, framing="auto")
+    gateway = ModbusConfig(mode="tcp", host="2.3.4.5", port=502, unit_id=1, framing="auto")
     control1 = ControlConfig(poll_interval_s=10, heating_target_c=28, cooling_target_c=20)
-    config1 = Config(broker=broker, gateway=gateway, board_profile_key="mwh366", control=control1)
+    config1 = Config(broker=broker, modbus=gateway, board_profile_key="mwh366", control=control1)
     updater.update_config(config1)
 
     control2 = ControlConfig(poll_interval_s=20, heating_target_c=28, cooling_target_c=20)
-    config2 = Config(broker=broker, gateway=gateway, board_profile_key="mwh366", control=control2)
+    config2 = Config(broker=broker, modbus=gateway, board_profile_key="mwh366", control=control2)
     updater.update_config(config2)
 
     assert calls["cb1"] == 1
@@ -481,7 +481,7 @@ def test_config_updater_all_callbacks_invoked():
 
 def test_config_updater_concurrent_updates_serialized():
     """Test that concurrent updates are serialized."""
-    from app.config import BrokerConfig, ControlConfig, GatewayConfig
+    from app.config import BrokerConfig, ControlConfig, ModbusConfig
 
     updater = ConfigUpdater()
 
@@ -493,15 +493,15 @@ def test_config_updater_concurrent_updates_serialized():
     updater.register_callback(callback)
 
     broker = BrokerConfig(host="1.2.3.4", port=1883, username=None, password=None)
-    gateway = GatewayConfig(host="2.3.4.5", port=4196, unit_id=1, framing="auto")
+    gateway = ModbusConfig(mode="tcp", host="2.3.4.5", port=502, unit_id=1, framing="auto")
 
     def update_thread(interval):
         control = ControlConfig(poll_interval_s=interval, heating_target_c=28, cooling_target_c=20)
-        config = Config(broker=broker, gateway=gateway, board_profile_key="mwh366", control=control)
+        config = Config(broker=broker, modbus=gateway, board_profile_key="mwh366", control=control)
         updater.update_config(config)
 
     base_control = ControlConfig(poll_interval_s=10, heating_target_c=28, cooling_target_c=20)
-    base_config = Config(broker=broker, gateway=gateway, board_profile_key="mwh366", control=base_control)
+    base_config = Config(broker=broker, modbus=gateway, board_profile_key="mwh366", control=base_control)
     updater.update_config(base_config)
 
     threads = [Thread(target=update_thread, args=(i,)) for i in [15, 20, 25]]
@@ -518,7 +518,7 @@ def test_load_config_temperature_out_of_range(temp_config_file):
     # MWH366 board has valid range, testing with out-of-range value
     config = {
         "broker": {"host": "1.2.3.4"},
-        "gateway": {"host": "5.6.7.8"},
+        "modbus": {"host": "5.6.7.8"},
         "board": {"profile": "mwh366"},
         "control": {"heating_target_c": 100},  # Out of range for MWH366
     }
@@ -531,12 +531,12 @@ def test_load_config_temperature_out_of_range(temp_config_file):
 
 def test_merge_config_update_rejects_static_field():
     """Test that static fields like 'board' are rejected in updates (A17, R16)."""
-    from app.config import BrokerConfig, ControlConfig, GatewayConfig
+    from app.config import BrokerConfig, ControlConfig, ModbusConfig
 
     broker = BrokerConfig(host="1.2.3.4", port=1883, username=None, password=None)
-    gateway = GatewayConfig(host="2.3.4.5", port=4196, unit_id=1, framing="auto")
+    gateway = ModbusConfig(mode="tcp", host="2.3.4.5", port=502, unit_id=1, framing="auto")
     control = ControlConfig(poll_interval_s=10, heating_target_c=28, cooling_target_c=20)
-    config = Config(broker=broker, gateway=gateway, board_profile_key="mwh366", control=control)
+    config = Config(broker=broker, modbus=gateway, board_profile_key="mwh366", control=control)
 
     # Attempt to update static 'profile' field
     with pytest.raises(ConfigError, match="static"):
@@ -553,7 +553,7 @@ def test_merge_config_update_rejects_static_field():
 
 def test_config_updater_callback_exception_isolation():
     """Test that callback exceptions are caught and don't prevent other callbacks (R14)."""
-    from app.config import BrokerConfig, ControlConfig, GatewayConfig
+    from app.config import BrokerConfig, ControlConfig, ModbusConfig
 
     updater = ConfigUpdater()
 
@@ -574,13 +574,13 @@ def test_config_updater_callback_exception_isolation():
     updater.register_callback(callback3)
 
     broker = BrokerConfig(host="1.2.3.4", port=1883, username=None, password=None)
-    gateway = GatewayConfig(host="2.3.4.5", port=4196, unit_id=1, framing="auto")
+    gateway = ModbusConfig(mode="tcp", host="2.3.4.5", port=502, unit_id=1, framing="auto")
     control1 = ControlConfig(poll_interval_s=10, heating_target_c=28, cooling_target_c=20)
-    config1 = Config(broker=broker, gateway=gateway, board_profile_key="mwh366", control=control1)
+    config1 = Config(broker=broker, modbus=gateway, board_profile_key="mwh366", control=control1)
     updater.update_config(config1)
 
     control2 = ControlConfig(poll_interval_s=20, heating_target_c=28, cooling_target_c=20)
-    config2 = Config(broker=broker, gateway=gateway, board_profile_key="mwh366", control=control2)
+    config2 = Config(broker=broker, modbus=gateway, board_profile_key="mwh366", control=control2)
 
     # Update should not raise despite callback2 raising
     result = updater.update_config(config2)
@@ -593,12 +593,12 @@ def test_config_updater_callback_exception_isolation():
 
 def test_merge_config_update_temperature_validation():
     """Test that temperature values are validated in updates."""
-    from app.config import BrokerConfig, ControlConfig, GatewayConfig
+    from app.config import BrokerConfig, ControlConfig, ModbusConfig
 
     broker = BrokerConfig(host="1.2.3.4", port=1883, username=None, password=None)
-    gateway = GatewayConfig(host="2.3.4.5", port=4196, unit_id=1, framing="auto")
+    gateway = ModbusConfig(mode="tcp", host="2.3.4.5", port=502, unit_id=1, framing="auto")
     control = ControlConfig(poll_interval_s=10, heating_target_c=28, cooling_target_c=20)
-    config = Config(broker=broker, gateway=gateway, board_profile_key="mwh366", control=control)
+    config = Config(broker=broker, modbus=gateway, board_profile_key="mwh366", control=control)
 
     # Attempt to set temperature out of range
     with pytest.raises(ConfigError, match="heating_target_c"):
@@ -607,16 +607,89 @@ def test_merge_config_update_temperature_validation():
 
 def test_config_updater_set_initial_config():
     """Test ConfigUpdater can be initialized and set initial config."""
-    from app.config import BrokerConfig, ControlConfig, GatewayConfig
+    from app.config import BrokerConfig, ControlConfig, ModbusConfig
 
     updater = ConfigUpdater()
     assert updater.get_config() is None
 
     broker = BrokerConfig(host="1.2.3.4", port=1883, username=None, password=None)
-    gateway = GatewayConfig(host="2.3.4.5", port=4196, unit_id=1, framing="auto")
+    gateway = ModbusConfig(mode="tcp", host="2.3.4.5", port=502, unit_id=1, framing="auto")
     control = ControlConfig(poll_interval_s=10, heating_target_c=28, cooling_target_c=20)
-    config = Config(broker=broker, gateway=gateway, board_profile_key="mwh366", control=control)
+    config = Config(broker=broker, modbus=gateway, board_profile_key="mwh366", control=control)
 
     result = updater.update_config(config)
     assert result is True
     assert updater.get_config() is config
+
+
+# ---- legacy section, timeout, merge ---------------------------------
+
+
+def write(path, data):
+    with open(path, "w") as f:
+        yaml.dump(data, f)
+
+
+def test_legacy_gateway_section_is_read_unchanged(temp_config_file):
+    """An existing config with `gateway:` loads as TCP, with its old port default and no restoration."""
+    write(
+        temp_config_file,
+        {"broker": {"host": "b"}, "gateway": {"host": "gw.local", "framing": "RTU_OVER_TCP", "unit_id": 3}},
+    )
+    config = load_config(temp_config_file)
+    assert (config.modbus.mode, config.modbus.host, config.modbus.port) == ("tcp", "gw.local", 4196)
+    assert config.modbus.unit_id == 3 and config.modbus.framing == "RTU_OVER_TCP"
+
+
+def test_legacy_gateway_errors_name_the_gateway_section(temp_config_file):
+    write(temp_config_file, {"broker": {"host": "b"}, "gateway": {"port": 4196}})
+    with pytest.raises(ConfigError, match=r"gateway\.host"):
+        load_config(temp_config_file)
+
+
+def test_modbus_section_wins_over_a_leftover_gateway_section(temp_config_file, valid_config_dict):
+    valid_config_dict["gateway"] = {"host": "old"}
+    write(temp_config_file, valid_config_dict)
+    assert load_config(temp_config_file).modbus.host == "192.168.1.40"
+
+
+def test_example_config_loads_unchanged():
+    config = load_config("config.yaml.example")
+    assert config.modbus.mode == "tcp" and config.modbus.framing == "auto"
+
+
+def test_tcp_timeout_is_honoured(temp_config_file, valid_config_dict):
+    valid_config_dict["modbus"]["timeout"] = 30
+    write(temp_config_file, valid_config_dict)
+    assert load_config(temp_config_file).modbus.timeout == 30.0
+
+
+@pytest.mark.parametrize("bad", [0, -1, float("nan"), float("inf"), None, [3], True, "soon", "nan"])
+def test_timeout_must_be_a_finite_number_above_zero(temp_config_file, valid_config_dict, bad):
+    valid_config_dict["modbus"]["timeout"] = bad
+    write(temp_config_file, valid_config_dict)
+    with pytest.raises(ConfigError, match="timeout"):
+        load_config(temp_config_file)
+
+
+def test_numeric_string_timeout_is_accepted(temp_config_file, valid_config_dict):
+    valid_config_dict["modbus"]["timeout"] = "2.5"
+    write(temp_config_file, valid_config_dict)
+    assert load_config(temp_config_file).modbus.timeout == 2.5
+
+
+def serial_config(tmp_path, **extra):
+    device = tmp_path / "ttyUSB0"
+    device.touch()
+    return {
+        "broker": {"host": "b"},
+        "modbus": {"mode": "serial", "serial_port": str(device), "baudrate": 19200, "parity": "E", **extra},
+    }
+
+
+def test_merge_keeps_every_serial_field(tmp_path, temp_config_file):
+    write(temp_config_file, serial_config(tmp_path, timeout=7, stopbits=2))
+    old = load_config(temp_config_file)
+    new = merge_config_update(old, {"poll_interval_s": 20})
+    assert new.control.poll_interval_s == 20
+    assert new.modbus == old.modbus

@@ -359,7 +359,7 @@ def test_transcript_keys_are_exactly_the_schema():
         "run_end",
         "blocks",
     }
-    assert t["format_version"] == TRANSCRIPT_FORMAT_VERSION == 2
+    assert t["format_version"] == TRANSCRIPT_FORMAT_VERSION == 3
     assert set(t["blocks"][0]) == {
         "table",
         "start",
@@ -368,7 +368,6 @@ def test_transcript_keys_are_exactly_the_schema():
         "outcome",
         "reason",
         "exception_code",
-        "repaired",
         "unconfirmed",
         "values",
     }
@@ -570,10 +569,10 @@ def test_mwh366_reports_e3_from_discrete_input_51():
     assert section(render(run, P366), "== Active faults") == ["E3 protection No water flow"]
 
 
-def test_block_marks_combine():
-    block = BlockResult(spec(Table.HOLDING, 3), Outcome.OK, values=(1, 2, 3), repaired=True, unconfirmed=True)
+def test_an_unconfirmed_block_is_marked():
+    block = BlockResult(spec(Table.HOLDING, 3), Outcome.OK, values=(1, 2, 3), unconfirmed=True)
     run = make_run(override={(Table.HOLDING, 3): block})
-    assert "[ok, repaired: unit id byte restored, unconfirmed: follows a timeout] holding 3-5" in lines(render(run))
+    assert "[ok, unconfirmed: follows a timeout] holding 3-5" in lines(render(run))
 
 
 def test_summary_and_faults_mark_values_from_unconfirmed_blocks():

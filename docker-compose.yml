@@ -1,7 +1,8 @@
 services:
   fairland-rs485-ha-controller:
-    image: lerebel103/fairland-rs485-ha-controller:latest
-    pull_policy: always
+    build: .
+    image: fairland-rs485-ha-controller:latest
+    pull_policy: never
     container_name: fairland-rs485-ha-controller
     restart: unless-stopped
 

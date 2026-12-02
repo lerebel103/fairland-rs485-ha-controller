@@ -218,10 +218,9 @@ class Harness:
         self.on_open = None
         self.connected_before_first_request = None
 
-    async def open(self, host, port, timeout, framing=readonly_link.Framing.TCP, trace_packet=None):
+    async def open(self, host, port, timeout, framing=readonly_link.Framing.TCP):
         self.opened.append((host, port, timeout))
         self.framing = framing
-        self.trace_packet = trace_packet
         if self.on_open:
             self.on_open()
         return self.client
@@ -332,7 +331,7 @@ def test_overwrite_allows_existing_path(tmp_path):
     path = tmp_path / "t.json"
     path.write_text("old")
     assert harness().run(["gw", "--yes", "--output", str(path), "--overwrite"]) == 0
-    assert json.loads(path.read_text())["format_version"] == 2
+    assert json.loads(path.read_text())["format_version"] == 3
 
 
 def test_non_interactive_stdin_without_yes_returns_2_naming_flag():
@@ -724,46 +723,6 @@ def test_unknown_framing_is_rejected(capsys):
     with pytest.raises(SystemExit) as exc:
         harness().run(["gw", "--yes", "--framing", "ascii"])
     assert exc.value.code == 2
-
-
-def test_restore_unit_id_needs_rtu_framing():
-    h = harness()
-    assert h.run(["gw", "--yes", "--restore-unit-id"]) == 2
-    assert "--restore-unit-id needs --framing rtu" in h.err.getvalue()
-    assert h.opened == [] and h.interrupt is None
-
-
-def test_restore_unit_id_installs_the_restorer_with_rtu_framing():
-    h = harness()
-    assert h.run(["gw", "--yes", "--framing", "rtu", "--restore-unit-id"]) == 0
-    assert h.trace_packet is not None
-    assert h.trace_packet.restored == 0
-
-
-def test_without_the_flag_no_restorer_is_installed():
-    h = harness()
-    assert h.run(["gw", "--yes", "--framing", "rtu"]) == 0
-    assert h.trace_packet is None
-
-
-def test_restored_blocks_are_reported_and_in_the_transcript(tmp_path, monkeypatch):
-    path = tmp_path / "t.json"
-    h = harness()
-    real_open = h.open
-
-    async def open_and_repair_first(*a, **kw):
-        client = await real_open(*a, **kw)
-        restorer = kw["trace_packet"]
-        client._on_request = lambda index: setattr(restorer, "restored", restorer.restored + 1) if index == 0 else None
-        return client
-
-    h.open = open_and_repair_first
-    assert h.run(["gw", "--yes", "--framing", "rtu", "--restore-unit-id", "--output", str(path)]) == 0
-    text = h.out.getvalue()
-    assert "[ok, repaired: unit id byte restored] coil 0-47" in text
-    assert "repaired: 1 block(s) had their lost unit id byte restored; the link is marginal" in text
-    blocks = json.loads(path.read_text())["blocks"]
-    assert [b["repaired"] for b in blocks] == [True] + [False] * (len(blocks) - 1)
 
 
 def test_rtu_framing_marks_blocks_after_a_timeout_unconfirmed_and_exits_1(tmp_path):

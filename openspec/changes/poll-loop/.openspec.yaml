@@ -1,0 +1,6 @@
+schema: spec-driven
+artifacts:
+  - proposal.md
+  - design.md
+  - specs/poll-loop.md
+  - tasks.md

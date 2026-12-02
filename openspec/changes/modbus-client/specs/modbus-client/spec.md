@@ -93,7 +93,7 @@ The client SHALL reconnect by itself after a lost connection, with exponential b
 - **THEN** only coil 0 and holding 0 to 4 SHALL be writable; with a verified `mwh366` copy only coil 0 and `power_mode`. Service parameters, `unit_id`, forced defrost and factory reset SHALL be refused for both.
 
 ### Requirement: Transport options (C5)
-The client SHALL support Modbus TCP and RTU-over-TCP framing and the board's unit id, and SHALL NOT restore a lost unit-id byte.
+The client SHALL support Modbus TCP and RTU-over-TCP framing and the board's unit id.
 
 #### Scenario: 5.1
 - **WHEN** the client is built with framing `rtu`

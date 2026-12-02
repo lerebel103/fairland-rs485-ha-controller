@@ -26,7 +26,7 @@ To find your family, read the model printed on the main control board. Reports f
 ## Hardware
 
 - **Heat pump**: one of the models above.
-- **Gateway**: an RS485 gateway, serial 9600 8N1, either in Modbus TCP to RTU mode or transparent (then pass `--framing rtu` to the probe). The reference setup uses a USR-WIFI232-610 in transparent TCP server mode on port 502.
+- **Gateway**: an RS485 gateway, serial 9600 8N1, either in Modbus TCP to RTU mode or transparent (then pass `--framing rtu` to the probe and set `framing: RTU_OVER_TCP` in the config). The reference setup uses a transparent bridge on port 502.
 - **Wiring**: the header is labelled `B A G +12V`. Connect A and B to the gateway and unplug the stock WiFi module, because the pump allows only one Modbus master.
 
 Opening the unit exposes mains voltage and may affect the warranty.
@@ -53,7 +53,7 @@ From the Docker image:
 docker run --rm -it --network host lerebel103/fairland-rs485-ha-controller .venv/bin/python -m app.modbus.probe <host>
 ```
 
-`--framing rtu` sends RTU frames over TCP, for a gateway that passes bytes through instead of converting Modbus TCP (if the probe gets no reply at all, check this first). `--keep-going` reads every block even after repeated failures. `--restore-unit-id` (with `--framing rtu`) accepts a reply whose first byte was lost on the bus, only when the restored frame matches the request and its CRC; such blocks are marked repaired. `--board` selects the board family (`mwh366`, the default, or `mwh298`; `--help` lists them) and with it the read plan, the unit id default and range, and the register names in the report. `--extended` also reads the blocks outside the vendor's allowed first addresses; it exists for `mwh298` only, and its values are reported as unverified. `--output` saves a JSON transcript, which holds no host name. Run with `--help` for the exit statuses.
+`--framing rtu` sends RTU frames over TCP, for a gateway that passes bytes through instead of converting Modbus TCP (if the probe gets no reply at all, check this first). `--keep-going` reads every block even after repeated failures. `--board` selects the board family (`mwh366`, the default, or `mwh298`; `--help` lists them) and with it the read plan, the unit id default and range, and the register names in the report. `--extended` also reads the blocks outside the vendor's allowed first addresses; it exists for `mwh298` only, and its values are reported as unverified. `--output` saves a JSON transcript, which holds no host name. Run with `--help` for the exit statuses.
 
 Record the results in the verification table on your board's page, for example [docs/boards/mwh366.md](docs/boards/mwh366.md#verification-on-the-axcr21v), with the date, and keep the transcript as evidence.
 

@@ -15,7 +15,7 @@ Everything after the probe (poll loop, MQTT, controls) needs one component that 
   - `write(key, value)`: encodes through the codec (so unverified or off-allowlist is refused before any I/O), sends function 05 or 06, then reads the value back and reports confirmed or mismatch.
 - `BoardProfile` gains `poll_blocks`, the blocks the controller reads each cycle (a subset of what the probe tries, only addresses the unit serves). Modifies `board-profiles`.
 - Extract the reply classification from `readonly_link.py` so the client and the probe share it. The probe's behaviour does not change.
-- No unit-id repair in the client (probe-only workaround, see `docs/design-decisions.md`). RTU framing over TCP is supported, as in the probe.
+- RTU framing over TCP is supported, as in the probe.
 
 ## Capabilities
 
@@ -35,5 +35,4 @@ Everything after the probe (poll loop, MQTT, controls) needs one component that 
 
 - Marking any profile verified, widening an allowlist, or writing to a real pump.
 - Config loading, the poll loop schedule, command queue, MQTT (changes 004 to 006).
-- Restoring the lost unit-id byte in the controller; fixing the gateway link.
 - Live hardware runs (need the user's go-ahead per `live-probe`).

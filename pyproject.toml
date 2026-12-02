@@ -4,7 +4,7 @@ version = "0.0.1"
 description = "Local Modbus TCP to MQTT bridge that exposes Fairland-built pool heat pumps to Home Assistant"
 requires-python = ">=3.14"
 dependencies = [
-    "pymodbus==3.16.1",
+    "pymodbus[serial]==3.16.1",
     "aiomqtt==2.5.1",
     "pyyaml==6.0.3",
 ]
@@ -21,6 +21,7 @@ dev = [
 [tool.ruff]
 line-length = 120
 target-version = "py314"
+exclude = [".python-version", ".gitignore", ".env*"]
 
 [tool.ruff.lint]
 select = ["E", "F", "W", "I", "N", "UP", "B", "A", "SIM"]

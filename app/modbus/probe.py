@@ -32,7 +32,6 @@ from app.modbus.readonly_link import (
     ReadOnlyLink,
     open_client,
 )
-from app.modbus.rtu_repair import UnitIdRestorer
 from app.version import __version__
 
 MAX_CONSECUTIVE_FAILURES = 2
@@ -162,13 +161,7 @@ def _parser() -> argparse.ArgumentParser:
         choices=[f.value for f in Framing],
         default=Framing.TCP.value,
         help="tcp: Modbus TCP, for a gateway that converts to RTU; "
-        "rtu: RTU frames over TCP, for a transparent gateway (default %(default)s)",
-    )
-    parser.add_argument(
-        "--restore-unit-id",
-        action="store_true",
-        help="with --framing rtu: accept a reply whose lost first byte (the unit id) is restored, "
-        "only if the restored frame matches the request and its CRC; such blocks are marked repaired",
+        "rtu: RTU frames over TCP, for a bridge that passes bytes through (default %(default)s)",
     )
     parser.add_argument("--timeout", type=float, default=3.0, help="reply timeout in seconds (default %(default)s)")
     parser.add_argument("--extended", action="store_true", help="also read the unverified extended blocks")
@@ -191,8 +184,6 @@ def _invalid(args: argparse.Namespace, profile: BoardProfile) -> str | None:
         return f"--unit-id must be between {low} and {high} for board {profile.key}"
     if not 0.5 <= args.timeout <= 30:
         return "--timeout must be between 0.5 and 30 seconds"
-    if args.restore_unit_id and args.framing != Framing.RTU.value:
-        return "--restore-unit-id needs --framing rtu"
     if args.extended and not profile.probe_extended_blocks:
         return f"board {profile.key} has no extended blocks"
     return None
@@ -219,11 +210,7 @@ async def _run(
     should_stop: Callable[[], bool],
     on_connected: Callable[[], None],
 ) -> ProbeRun:
-    restorer = UnitIdRestorer() if args.restore_unit_id else None
-    if restorer is None:
-        client = await open(args.host, args.port, args.timeout, Framing(args.framing))
-    else:
-        client = await open(args.host, args.port, args.timeout, Framing(args.framing), trace_packet=restorer)
+    client = await open(args.host, args.port, args.timeout, Framing(args.framing))
     try:
         on_connected()
         plan = standard_plan(profile) + (extended_plan(profile) if args.extended else ())
@@ -233,7 +220,6 @@ async def _run(
             allowed=frozenset(plan),
             min_gap_s=profile.read_rules.min_gap_s,
             should_stop=should_stop,
-            repaired_count=(lambda: restorer.restored) if restorer is not None else (lambda: 0),
             order_matched=Framing(args.framing) is Framing.RTU,
         )
         return await run_probe(
