@@ -1,4 +1,6 @@
-# MQTT broker configuration (required: host)
+# Name of this heat pump in MQTT topics and Home Assistant ids (a-z, 0-9, _; 1 to 32 characters)
+device_id: "pool_heat_pump"      # optional, default pool_heat_pump
+# MQTT broker configuration (required: host). Home Assistant must use the same broker.
 broker:
   host: "192.168.1.10"
   port: 1883                     # optional, default 1883
@@ -12,6 +14,8 @@ modbus:
   # For use with Modbus TCP gateway wired to heat pump's RS485 header.
   # Gateway must be in "Modbus TCP to RTU" mode, serial 9600 8N1.
   mode: "tcp"
+  # The host and port are the starting values: change them later from Home Assistant
+  # (device page, Configuration section) and the app saves the new address here.
   host: "192.168.1.40"
   port: 502                      # optional, default 502
   unit_id: 1                     # optional, default 1 (range 1-247)
@@ -37,7 +41,7 @@ board:
 
 # Control and polling settings
 control:
-  poll_interval_s: 10            # optional, default 10 (must be > 0)
+  poll_interval_s: 5             # optional, default 5 (integer, 1 to 30 seconds)
   heating_target_c: 28           # optional, temperature in °C (within board range)
   cooling_target_c: 20           # optional, temperature in °C (within board range)
 

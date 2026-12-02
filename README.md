@@ -57,6 +57,8 @@ docker run --rm -it --network host lerebel103/fairland-rs485-ha-controller .venv
 
 Record the results in the verification table on your board's page, for example [docs/boards/mwh366.md](docs/boards/mwh366.md#verification-on-the-axcr21v), with the date, and keep the transcript as evidence.
 
+## Home Assistant
+Not yet checked against a real pump or Home Assistant. The device appears through MQTT discovery. Its Configuration section on the device page has three settings: gateway host, gateway port and poll interval (1 to 30 s, default 5 s). They are text boxes. Changing the host or port reconnects the gateway. Broker settings stay in `config.yaml`. All entities are read-only. Entities whose meaning is not yet verified are disabled by default; enable them on the device page.
 ## Quick start
 
 Not usable yet. Once the controller is implemented:

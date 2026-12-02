@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, Mock
 
@@ -605,3 +606,52 @@ class TestUpdatesDuringWrites:
         assert state.settings.poll_interval_s == 20.0
         assert state.last_write is not None and state.last_write.key == "power"
         assert client.writes == [("power_mode", 1), ("power", True)]
+
+
+# ---- recurring failure logs are throttled (log-throttling L4.1, L5.1) -----------------------------
+
+
+class TestThrottledFailureLogs:
+    @staticmethod
+    def failing_snapshot(blocks: int = 26):
+        from app.modbus.client import PollSnapshot as ClientSnapshot
+        from app.modbus.model import Table
+        from app.modbus.readonly_link import BlockResult, BlockSpec, FailReason, Outcome
+
+        results = tuple(
+            BlockResult(BlockSpec(Table.HOLDING, i * 3, 3), Outcome.FAILED, reason=FailReason.CONNECTION_LOST)
+            for i in range(blocks)
+        )
+        return ClientSnapshot(values={}, blocks=results, taken_at=datetime.now(UTC), complete=False)
+
+    async def test_a_one_hour_gateway_outage_logs_at_most_61_lines_and_one_recovery(self, config, caplog):
+        from app.log_throttle import LogThrottle
+        from tests.unit.fakes import FakeClock
+
+        clock = FakeClock()
+        throttle = LogThrottle(logging.getLogger("app.control.poll_loop"), clock=clock.monotonic)
+        loop = make_loop(AsyncMock(spec=ModbusClient), config, throttle=throttle)
+        loop._client.connected = False
+        state = loop.get_state()
+        with caplog.at_level(logging.INFO, logger="app.control.poll_loop"):
+            for _ in range(3600):  # one failed pass per second, 26 failed blocks each
+                state = loop._update_state_from_poll(state, self.failing_snapshot())
+                clock.advance(1.0)
+            outage_lines = len(caplog.records)
+            recovered = self.failing_snapshot(0)
+            loop._update_state_from_poll(state, recovered)
+        assert 1 <= outage_lines <= 61
+        assert len(caplog.records) == outage_lines + 1
+        assert state.poll_error_count == 3600 * 26, "every failed block is still counted"
+
+    async def test_a_pass_that_raises_is_logged_once_per_window(self, config, caplog):
+        client = AsyncMock(spec=ModbusClient)
+        client.poll.side_effect = RuntimeError("bus down")
+        loop = make_loop(client, config)
+        with caplog.at_level(logging.WARNING, logger="app.control.poll_loop"):
+            task = asyncio.create_task(loop.run())
+            while client.poll.await_count < 20:
+                await asyncio.sleep(0.001)
+            await loop.stop()
+            await task
+        assert [r for r in caplog.records if "Poll failed" in r.getMessage()].__len__() == 1

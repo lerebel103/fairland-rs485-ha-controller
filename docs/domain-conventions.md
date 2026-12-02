@@ -16,6 +16,29 @@ Units, signs and naming used across the app. Change them only through an OpenSpe
 - Operating mode means auto / heating / cooling (holding register 0). Power mode is the speed selection in holding register 1; its values are named per board (`mwh298`: smart / silence / super silence / turbo; `mwh366`: silence / smart / turbo), so never reuse a raw value across boards. Do not call either one just "mode".
 - "Fault" covers both failures and protections. The fault table marks which is which.
 
+## MQTT and Home Assistant
+Built in `app/ha/`; not yet verified against a real Home Assistant or the pump. Payloads are checked against the documented fields only.
+- **Topics.** The prefix is `fairland` and `<node>` defaults to `pool_heat_pump` (config key `device_id`, `[a-z0-9_]{1,32}`).
+
+| Purpose | Topic | Retained |
+|---|---|---|
+| App availability | `fairland/<node>/availability` | yes |
+| Pump availability | `fairland/<node>/pump/availability` | yes |
+| Pump state | `fairland/<node>/<component>/<key>/state` | no |
+| Fault attributes | `fairland/<node>/sensor/fault/attributes` | no |
+| Diagnostic state | `fairland/<node>/diagnostic/<name>/state` | no |
+| Setting state | `fairland/<node>/settings/<key>/state` | yes |
+| Setting command | `fairland/<node>/settings/<key>/set` | never; a retained command is ignored |
+| Discovery | `homeassistant/<component>/<node>_<key>/config` | yes |
+
+- **Retention.** Discovery, availability and settings state are retained. Sensor and diagnostic state is not, so a value never outlives the app. Retained messages use QoS 1, the rest QoS 0. Discovery is left in place on shutdown; only the app availability goes `offline`.
+- **Availability.** Two topics, `availability_mode: all`. Pump entities list both; diagnostics and settings list only the app topic. The app topic carries the last will. The pump topic goes `offline` after 3 consecutive passes with no successful block and `online` on the first pass with one. Sensors also carry `expire_after` of 10 × the poll interval.
+- **Enum slugs.** Enum options are the lowercase snake_case of the profile's value name (`super silence` becomes `super_silence`). A raw value with no name is not published.
+- **Classes and units.** Each entity takes its device class, state class and unit from the register (°C, A, V, Hz, %, RPM). Compressor power is `apparent_power` in VA, named "Compressor power (estimated)", and exists only when current and PFC voltage were both read. Operating mode, power mode and fault are `enum` sensors; power, running and fault active use `power`, `running` and `problem`.
+- **Entity ids.** Discovery sets `default_entity_id` as `<component>.<node>_<key>`, with `unique_id` `fairland_<node>_<key>`. `object_id` is not used: Home Assistant 2026.4 ignores it.
+- **Disabled by default.** The `din*` and `out*` bits and registers whose evidence is community only.
+- **Fault.** The fault sensor shows the lowest-address active code exactly as the pump's display writes it (`E3`, `Eb`), or `none`. The fault description sensor shows the short name of every active fault, lowest address first, joined with commas (`no flow`), or `No fault`. The fault sensor's attributes list every active fault (code, address, kind, description). Nothing about faults is published for a pass that did not read the fault block.
+- **Settings.** Gateway host, gateway port and poll interval are `text` and `number` (box) entities in the `config` category. All pump entities are read-only.
 ## Modbus
 
 - Addresses are zero-based protocol addresses, as written in the vendor table.

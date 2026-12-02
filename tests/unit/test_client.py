@@ -703,3 +703,141 @@ async def test_a_failed_serial_connection_is_a_connection_failure(monkeypatch):
     monkeypatch.setattr("app.modbus.client.open_serial_client", refuse)
     result = await ModbusClient(M366, serial_port="/dev/ttyUSB0").read_block(BlockDef(H, 0, 3))
     assert result.outcome is Outcome.FAILED and result.reason is FailReason.CONNECTION_LOST
+
+
+# ---- reconnect to a new gateway address (C6) ---------------------------------------------------------
+
+
+@pytest.fixture
+def tcp_opens(monkeypatch):
+    """Replace the TCP connection helper; record the host and port of every open."""
+    opened, clients = [], []
+
+    async def fake_open(host, port, timeout, framing):
+        opened.append((host, port))
+        item = clients.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    monkeypatch.setattr("app.modbus.client.open_client", fake_open)
+    return opened, clients
+
+
+async def test_the_next_read_after_a_reconnect_goes_to_the_new_address(tcp_opens):
+    """C6.2"""
+    opened, clients = tcp_opens
+    clock = FakeClock()
+    old = FakeWritableClient(clock, [registers([1, 2, 3])])
+    new = FakeWritableClient(clock, [registers([4, 5, 6])])
+    clients.extend([old, new])
+    client = ModbusClient(M366, host="old-gw", port=502, sleep=clock.sleep, monotonic=clock.monotonic)
+    await client.read_block(BlockDef(H, 0, 3))
+    await client.reconnect("new-gw", 4196)
+    assert old.closed == 1
+    result = await client.read_block(BlockDef(H, 0, 3))
+    assert result.values == (4, 5, 6)
+    assert opened == [("old-gw", 502), ("new-gw", 4196)]
+    assert len(old.calls) == 1 and len(new.calls) == 1
+
+
+async def test_reconnect_keeps_the_unit_id(tcp_opens):
+    opened, clients = tcp_opens
+    clock = FakeClock()
+    new = FakeWritableClient(clock, [registers([1, 2, 3])])
+    clients.append(new)
+    client = ModbusClient(M366, host="old-gw", unit_id=5, sleep=clock.sleep, monotonic=clock.monotonic)
+    await client.reconnect("new-gw", 4196)
+    await client.read_block(BlockDef(H, 0, 3))
+    assert new.calls[0].device_id == 5
+
+
+async def test_reconnect_waits_for_the_request_in_flight(tcp_opens):
+    """C6.1: the read in flight finishes on the old address; nothing is sent there afterwards."""
+    opened, clients = tcp_opens
+    clock = FakeClock()
+    started, release = asyncio.Event(), asyncio.Event()
+
+    class SlowClient(FakeWritableClient):
+        async def read_holding_registers(self, address, *, count, device_id):
+            started.set()
+            await release.wait()
+            return await super().read_holding_registers(address, count=count, device_id=device_id)
+
+    old = SlowClient(clock, [registers([1, 2, 3])])
+    new = FakeWritableClient(clock, [registers([4, 5, 6])])
+    clients.extend([old, new])
+    client = ModbusClient(M366, host="old-gw", sleep=clock.sleep, monotonic=clock.monotonic)
+    read = asyncio.create_task(client.read_block(BlockDef(H, 0, 3)))
+    await started.wait()
+    switch = asyncio.create_task(client.reconnect("new-gw", 4196))
+    await asyncio.sleep(0)
+    assert not switch.done() and old.closed == 0
+    release.set()
+    assert (await read).values == (1, 2, 3)
+    await switch
+    assert old.closed == 1 and len(old.calls) == 1
+    assert (await client.read_block(BlockDef(H, 0, 3))).values == (4, 5, 6)
+    assert opened == [("old-gw", 502), ("new-gw", 4196)]
+
+
+async def test_reconnect_skips_an_earlier_backoff_and_a_failed_connect_backs_off_again(tcp_opens):
+    """C6.2"""
+    opened, clients = tcp_opens
+    clock = FakeClock()
+    clients.extend([OSError("down"), OSError("still down"), FakeWritableClient(clock, [registers([1, 2, 3])])])
+    client = ModbusClient(M366, host="old-gw", sleep=clock.sleep, monotonic=clock.monotonic)
+    assert (await client.read_block(BlockDef(H, 0, 3))).reason is FailReason.CONNECTION_LOST
+    await client.reconnect("new-gw", 4196)
+    assert (await client.read_block(BlockDef(H, 0, 3))).reason is FailReason.CONNECTION_LOST  # tried at once
+    assert opened == [("old-gw", 502), ("new-gw", 4196)]
+    assert (await client.read_block(BlockDef(H, 0, 3))).reason is FailReason.CONNECTION_LOST  # now backing off
+    assert len(opened) == 2
+    clock.advance(1.0)
+    assert (await client.read_block(BlockDef(H, 0, 3))).outcome is Outcome.OK
+    assert opened[-1] == ("new-gw", 4196)
+
+
+async def test_a_serial_client_refuses_to_reconnect(serial_opens):
+    """C6.3"""
+    opened, clients = serial_opens
+    device = FakeWritableClient(FakeClock(), [registers([1, 2, 3])])
+    clients.append(device)
+    client = ModbusClient(M366, serial_port="/dev/ttyUSB0")
+    await client.read_block(BlockDef(H, 0, 3))
+    with pytest.raises(ValueError, match="serial"):
+        await client.reconnect("gw", 4196)
+    assert device.closed == 0 and client.connected
+    assert len(opened) == 1
+
+
+async def test_a_poll_pass_spanning_a_gateway_change_is_discarded(tcp_opens):
+    """No snapshot may mix readings from two gateways: the pass is void and the rest is not read."""
+    opened, clients = tcp_opens
+    clock = FakeClock()
+    started, release = asyncio.Event(), asyncio.Event()
+    blocks = M366.poll_blocks
+
+    class GatedClient(FakeWritableClient):
+        async def _call(self, *args, **kwargs):
+            if len(self.calls) == 2:  # hold the pass after two blocks
+                started.set()
+                await release.wait()
+            return await super()._call(*args, **kwargs)
+
+    old = GatedClient(clock, [reply_for(b) for b in blocks])
+    new = FakeWritableClient(clock, [reply_for(b) for b in blocks])
+    clients.extend([old, new])
+    client = ModbusClient(M366, host="old-gw", sleep=clock.sleep, monotonic=clock.monotonic)
+    poll = asyncio.create_task(client.poll())
+    await started.wait()
+    switch = asyncio.create_task(client.reconnect("new-gw", 4196))
+    release.set()
+    snapshot = await poll
+    await switch
+    assert snapshot.values == {} and not snapshot.complete
+    assert all(b.outcome is Outcome.FAILED for b in snapshot.blocks)
+    assert len(snapshot.blocks) == len(blocks)
+    assert len(new.calls) == 0, "nothing of the void pass was read from the new gateway"
+    fresh = await client.poll()
+    assert fresh.complete and len(new.calls) == len(blocks)

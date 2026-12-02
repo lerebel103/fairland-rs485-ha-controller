@@ -1,0 +1,263 @@
+"""Discovery payloads for sensors, binary sensors and diagnostics (spec P2, P4, P5, P6.1, P7.1, P9)."""
+
+from __future__ import annotations
+
+import json
+import re
+
+import pytest
+
+from app.ha import topics
+from app.ha.catalogue import build_catalogue
+from app.ha.discovery import build_discovery
+from app.modbus.boards import PROFILES
+from app.modbus.boards.mwh366 import PROFILE as MWH366
+from tests.unit.fakes import FakeSettings
+
+NODE = "pool_heat_pump"
+INTERVAL = 7
+VERSION = "9.8.7"
+
+
+def build(profile=MWH366, node=NODE, interval=INTERVAL):
+    return build_discovery(profile, node, VERSION, interval, FakeSettings())
+
+
+def by_key(profile=MWH366) -> dict[str, tuple[str, dict]]:
+    out = {}
+    for topic, payload in build(profile):
+        key = payload["unique_id"].removeprefix(f"fairland_{NODE}_")
+        out[key] = (topic, payload)
+    return out
+
+
+@pytest.fixture(scope="module")
+def entries():
+    return by_key()
+
+
+def test_one_payload_per_entity_on_discovery_topic(entries):
+    specs = list(build_catalogue(MWH366))
+    assert set(entries) == {s.key for s in specs}
+    for spec in specs:
+        topic, _ = entries[spec.key]
+        assert topic == topics.discovery_topic(spec.component, NODE, spec.key)
+
+
+@pytest.mark.parametrize("profile", PROFILES.values(), ids=list(PROFILES))
+def test_common_fields_and_no_object_id(profile):
+    result = build(profile)
+    assert result
+    devices = []
+    for _, p in result:
+        assert "object_id" not in p
+        assert p["unique_id"].startswith(f"fairland_{NODE}_")
+        component, _, entity = p["default_entity_id"].partition(".")
+        assert component in ("sensor", "binary_sensor", "text", "number")
+        assert entity == p["unique_id"].removeprefix("fairland_")
+        assert p["origin"]["name"]
+        assert p["origin"]["sw_version"] == VERSION
+        assert p["name"]
+        assert p["state_topic"]
+        devices.append(p["device"])
+        json.dumps(p)  # serialisable
+    assert all(d == devices[0] for d in devices)
+
+
+def test_payloads_are_stable_across_calls():
+    assert build() == build()
+
+
+def test_unique_ids_are_unique():
+    ids = [p["unique_id"] for _, p in build()]
+    assert len(ids) == len(set(ids))
+
+
+def test_device_block_carries_profile_label_and_app_version(entries):
+    device = entries["inlet_temp"][1]["device"]
+    assert device["model"] == MWH366.name
+    assert device["sw_version"] == VERSION
+    assert device["identifiers"] == [f"fairland_{NODE}"]
+    assert device["name"]
+    assert device["manufacturer"]
+    assert set(device) == {"identifiers", "name", "manufacturer", "model", "sw_version"}
+
+
+def test_node_changes_ids_and_topics():
+    out = by_key_for_node("other_node")
+    topic, payload = out["inlet_temp"]
+    assert topic == "homeassistant/sensor/other_node_inlet_temp/config"
+    assert payload["unique_id"] == "fairland_other_node_inlet_temp"
+    assert payload["state_topic"] == "fairland/other_node/sensor/inlet_temp/state"
+
+
+def by_key_for_node(node):
+    return {p["unique_id"].removeprefix(f"fairland_{node}_"): (t, p) for t, p in build(node=node)}
+
+
+def test_pump_entities_list_both_topics_with_mode_all(entries):
+    pump_keys = {s.key for s in build_catalogue(MWH366) if s.pump}
+    assert pump_keys
+    for key in pump_keys:
+        p = entries[key][1]
+        assert p["availability"] == [
+            {"topic": topics.app_availability(NODE)},
+            {"topic": topics.pump_availability(NODE)},
+        ]
+        assert p["availability_mode"] == "all"
+
+
+def test_diagnostics_list_only_app_topic(entries):
+    diag = [s for s in build_catalogue(MWH366) if s.category == "diagnostic"]
+    assert len(diag) == 9
+    for spec in diag:
+        p = entries[spec.key][1]
+        assert p["availability"] == [{"topic": topics.app_availability(NODE)}]
+        assert p["availability_mode"] == "all"
+        assert p["entity_category"] == "diagnostic"
+        assert p["state_topic"] == topics.diagnostic_state(NODE, spec.key.removeprefix("diag_"))
+
+
+def test_expire_after_on_pump_sensors_and_binary_sensors_only(entries):
+    for spec in build_catalogue(MWH366):
+        p = entries[spec.key][1]
+        if spec.component in ("sensor", "binary_sensor") and spec.pump:
+            assert p["expire_after"] == 10 * INTERVAL, spec.key
+        else:
+            assert "expire_after" not in p, spec.key
+
+
+def test_expire_after_follows_interval():
+    out = by_key_for_node(NODE)
+    new = {p["unique_id"].removeprefix(f"fairland_{NODE}_"): p for _, p in build(interval=1)}
+    assert new["inlet_temp"]["expire_after"] == 10
+    assert out["inlet_temp"][1]["expire_after"] == 70
+
+
+def test_numeric_sensor_schema(entries):
+    p = entries["inlet_temp"][1]
+    assert (p["device_class"], p["unit_of_measurement"], p["state_class"]) == ("temperature", "°C", "measurement")
+    p = entries["fan_speed"][1]
+    assert p["unit_of_measurement"] == "RPM" and p["state_class"] == "measurement"
+    assert "device_class" not in p
+    p = entries["compressor_speed_pct"][1]
+    assert p["unit_of_measurement"] == "%" and "device_class" not in p
+
+
+def test_compressor_power_estimate(entries):
+    p = entries["compressor_power_est"][1]
+    assert "estimated" in p["name"]
+    assert (p["device_class"], p["unit_of_measurement"], p["state_class"]) == ("apparent_power", "VA", "measurement")
+
+
+def test_absent_optional_fields_are_omitted(entries):
+    p = entries["compressor_demand"][1]
+    assert p["expire_after"] == 10 * INTERVAL  # a stale on/off state must not look current
+    for k in ("device_class", "unit_of_measurement", "state_class", "options", "entity_category"):
+        assert k not in p
+
+
+def test_enum_sensors_carry_options(entries):
+    spec = {s.key: s for s in build_catalogue(MWH366)}
+    for key in ("operating_mode", "power_mode", "fault", "diag_verification"):
+        p = entries[key][1]
+        assert p["device_class"] == "enum"
+        assert p["options"] == list(spec[key].options)
+    assert entries["fault"][1]["options"][0] == "none"
+    assert entries["diag_verification"][1]["options"] == ["verified", "unverified"]
+
+
+def test_fault_sensor_has_attributes_topic(entries):
+    p = entries["fault"][1]
+    assert p["json_attributes_topic"] == topics.fault_attributes(NODE)
+    others = [k for k, (_, q) in entries.items() if k != "fault" and "json_attributes_topic" in q]
+    assert others == []
+
+
+def test_binary_sensors(entries):
+    for key in ("power", "running", "defrosting", "compressor_demand", "fault_active", "diag_gateway_link"):
+        topic, p = entries[key]
+        assert topic.startswith("homeassistant/binary_sensor/")
+        assert p["payload_on"] == "ON" and p["payload_off"] == "OFF"
+    assert entries["power"][1]["device_class"] == "power"
+    assert entries["running"][1]["device_class"] == "running"
+    assert "device_class" not in entries["defrosting"][1]
+    assert "device_class" not in entries["compressor_demand"][1]
+    assert entries["fault_active"][1]["device_class"] == "problem"
+    assert entries["diag_gateway_link"][1]["device_class"] == "connectivity"
+    assert entries["power"][1]["state_topic"] == topics.state_topic(NODE, "binary_sensor", "power")
+
+
+def test_sensors_have_no_on_off_payloads(entries):
+    assert "payload_on" not in entries["inlet_temp"][1]
+
+
+def test_diagnostic_schemas(entries):
+    p = entries["diag_last_poll"][1]
+    assert p["device_class"] == "timestamp"
+    p = entries["diag_poll_duration"][1]
+    assert (p["device_class"], p["unit_of_measurement"], p["state_class"]) == ("duration", "s", "measurement")
+    assert entries["diag_failed_passes"][1]["state_class"] == "measurement"
+    assert entries["diag_read_failures"][1]["state_class"] == "total_increasing"
+    assert entries["diag_decode_errors"][1]["state_class"] == "total_increasing"
+    for key in ("diag_app_version", "diag_board"):
+        assert "device_class" not in entries[key][1]
+
+
+def test_disabled_entities_flagged(entries):
+    spec = {s.key: s for s in build_catalogue(MWH366)}
+    disabled = [k for k, s in spec.items() if not s.enabled_by_default]
+    assert disabled
+    for key, (_, p) in entries.items():
+        if key in disabled:
+            assert p["enabled_by_default"] is False
+        else:
+            assert "enabled_by_default" not in p
+
+
+SETTINGS = ("gateway_host", "gateway_port", "poll_interval")
+
+
+def test_settings_entities_topics_and_availability(entries):
+    for key in SETTINGS:
+        topic, p = entries[key]
+        component = p["default_entity_id"].partition(".")[0]
+        assert topic == topics.discovery_topic(component, NODE, key)
+        assert p["command_topic"] == topics.setting_command(NODE, key)
+        assert p["state_topic"] == topics.setting_state(NODE, key)
+        assert p["entity_category"] == "config"
+        assert p["availability"] == [{"topic": topics.app_availability(NODE)}]
+        assert p.get("availability_mode", "all") == "all"
+        assert not p.get("retain", False)
+        assert "expire_after" not in p
+        assert "enabled_by_default" not in p
+
+
+def test_settings_host_text_constraints(entries):
+    p = entries["gateway_host"][1]
+    assert p["default_entity_id"].startswith("text.")
+    assert (p["min"], p["max"]) == (1, 253)
+    assert p["pattern"] == r"^[A-Za-z0-9._:-]{1,253}$"
+    assert "mode" not in p or p["mode"] == "text"
+    rx = re.compile(p["pattern"])
+    assert rx.fullmatch("192.168.1.5") and rx.fullmatch("gw-1.local") and rx.fullmatch("fe80::1")
+    for bad in ("", "a b", "a/b", "a;b", "x" * 254):
+        assert not rx.fullmatch(bad)
+
+
+def test_settings_numbers_are_boxes_with_bounds(entries):
+    port = entries["gateway_port"][1]
+    assert port["default_entity_id"].startswith("number.")
+    assert (port["mode"], port["min"], port["max"], port["step"]) == ("box", 1, 65535, 1)
+    assert "unit_of_measurement" not in port
+    interval = entries["poll_interval"][1]
+    assert (interval["mode"], interval["min"], interval["max"], interval["step"]) == ("box", 1, 30, 1)
+    assert interval["unit_of_measurement"] == "s"
+    assert all(p.get("mode") != "slider" for _, p in build())
+
+
+def test_no_payload_exposes_broker_credentials():
+    for profile in PROFILES.values():
+        text = json.dumps(build(profile)).lower()
+        for word in ("broker", "username", "password"):
+            assert word not in text, word

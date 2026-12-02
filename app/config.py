@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import math
+import re
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,6 +13,7 @@ from typing import Any
 
 import yaml
 
+from app.log_throttle import LogThrottle, safe_text
 from app.modbus.boards import get_profile
 
 logger = logging.getLogger(__name__)
@@ -30,6 +32,10 @@ class Framing:
     TCP = "TCP"
     AUTO = "auto"
     VALID = frozenset({RTU_OVER_TCP, TCP, AUTO})
+
+
+DEVICE_ID_DEFAULT = "pool_heat_pump"
+_DEVICE_ID_RE = re.compile(r"[a-z0-9_]{1,32}")
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,7 +71,7 @@ class ModbusConfig:
 class ControlConfig:
     """Control setpoints and polling configuration."""
 
-    poll_interval_s: float
+    poll_interval_s: int
     heating_target_c: float
     cooling_target_c: float
 
@@ -78,6 +84,7 @@ class Config:
     modbus: ModbusConfig
     board_profile_key: str
     control: ControlConfig
+    device_id: str = DEVICE_ID_DEFAULT
 
 
 def _validate_port(value: int, field_name: str) -> None:
@@ -104,10 +111,21 @@ def _parse_timeout(value: Any, field_name: str) -> float:
     return float(value)
 
 
-def _validate_poll_interval(value: float, field_name: str) -> None:
-    """Validate poll interval is positive."""
-    if not isinstance(value, (int, float)) or value <= 0:
-        raise ConfigError(f"{field_name}: poll interval must be a positive number, got {value}")
+POLL_INTERVAL_DEFAULT_S = 5
+POLL_INTERVAL_RANGE_S = (1, 30)
+
+
+def _parse_poll_interval(value: Any, field_name: str) -> int:
+    """Parse the poll interval: an integer number of seconds from 1 to 30 (integer strings are accepted)."""
+    if isinstance(value, str):
+        try:
+            value = int(value)
+        except ValueError as e:
+            raise ConfigError(f"{field_name}: poll interval must be an integer, got {value!r}") from e
+    low, high = POLL_INTERVAL_RANGE_S
+    if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+        raise ConfigError(f"{field_name}: poll interval must be an integer from {low} to {high} seconds, got {value!r}")
+    return value
 
 
 def _validate_temperature(value: float, field_name: str, board_key: str) -> None:
@@ -303,13 +321,9 @@ def load_config(path: str | None = None) -> Config:
 
     # Extract control section
     control_dict = raw.get("control") or {}
-    poll_interval_s = control_dict.get("poll_interval_s", 10)
-    if isinstance(poll_interval_s, str):
-        try:
-            poll_interval_s = float(poll_interval_s)
-        except ValueError as e:
-            raise ConfigError(f"control.poll_interval_s: must be a number, got {poll_interval_s}") from e
-    _validate_poll_interval(poll_interval_s, "control.poll_interval_s")
+    poll_interval_s = _parse_poll_interval(
+        control_dict.get("poll_interval_s", POLL_INTERVAL_DEFAULT_S), "control.poll_interval_s"
+    )
 
     # Get board defaults for setpoints
     heating_reg = None
@@ -347,7 +361,13 @@ def load_config(path: str | None = None) -> Config:
         poll_interval_s=poll_interval_s, heating_target_c=heating_target_c, cooling_target_c=cooling_target_c
     )
 
-    return Config(broker=broker, modbus=modbus, board_profile_key=board_profile_key, control=control)
+    device_id = raw.get("device_id", DEVICE_ID_DEFAULT)
+    if not isinstance(device_id, str) or _DEVICE_ID_RE.fullmatch(device_id) is None:
+        raise ConfigError(f"device_id: must be 1 to 32 characters of a-z, 0-9 and _, got {device_id!r}")
+
+    return Config(
+        broker=broker, modbus=modbus, board_profile_key=board_profile_key, control=control, device_id=device_id
+    )
 
 
 def merge_config_update(old: Config, update_dict: dict[str, Any]) -> Config:
@@ -369,6 +389,8 @@ def merge_config_update(old: Config, update_dict: dict[str, Any]) -> Config:
             "poll_interval_s",
             "heating_target_c",
             "cooling_target_c",
+            "gateway_host",
+            "gateway_port",
         }
     )
 
@@ -378,8 +400,14 @@ def merge_config_update(old: Config, update_dict: dict[str, Any]) -> Config:
                 raise ConfigError(f"Config field '{key}' is static and cannot be updated at runtime")
             raise ConfigError(f"Unknown config field: {key}")
 
+    if old.modbus.mode != "tcp":
+        for key in ("gateway_host", "gateway_port"):
+            if key in update_dict:
+                raise ConfigError(f"{key}: cannot be updated in {old.modbus.mode} mode, there is no gateway")
+
     # Build a full YAML structure for validation
     full_dict: dict[str, Any] = {
+        "device_id": old.device_id,
         "broker": {
             "host": old.broker.host,
             "port": old.broker.port,
@@ -418,7 +446,12 @@ def merge_config_update(old: Config, update_dict: dict[str, Any]) -> Config:
 
     # Apply updates to the dict (only updatable fields at this point, guaranteed by validation above)
     for key, value in update_dict.items():
-        full_dict["control"][key] = value
+        if key == "gateway_host":
+            full_dict["modbus"]["host"] = value
+        elif key == "gateway_port":
+            full_dict["modbus"]["port"] = value
+        else:
+            full_dict["control"][key] = value
 
     # Validate using load_config logic
     import tempfile
@@ -436,7 +469,9 @@ def merge_config_update(old: Config, update_dict: dict[str, Any]) -> Config:
 class Persistence:
     """Debounced persistence of config changes to config.yaml."""
 
-    def __init__(self, config_path: str, debounce_delay_s: float = 5.0) -> None:
+    PERSIST_FAILED_KEY = "config_persist_failed"
+
+    def __init__(self, config_path: str, debounce_delay_s: float = 5.0, throttle: LogThrottle | None = None) -> None:
         """Initialize persistence helper.
 
         Args:
@@ -448,6 +483,8 @@ class Persistence:
         self._pending_config: Config | None = None
         self._timer: Any = None
         self._lock = Lock()
+        self._write_lock = Lock()  # one write at a time; flush waits for a write already running
+        self._throttle = throttle or LogThrottle(logger)
 
     def queue_save(self, config: Config) -> None:
         """Queue a config save with debounce.
@@ -468,16 +505,26 @@ class Persistence:
             self._timer.daemon = True
             self._timer.start()
 
+    def flush(self) -> None:
+        """Write a pending config now instead of waiting for the debounce timer (used at shutdown)."""
+        with self._lock:
+            timer, self._timer = self._timer, None
+        if timer is not None:
+            timer.cancel()
+        self._do_save()
+
     def _do_save(self) -> None:
         """Write the pending config to disk."""
-        with self._lock:
-            if self._pending_config is None:
-                return
+        with self._write_lock:
+            with self._lock:
+                if self._pending_config is None:
+                    return
+                config = self._pending_config
+                self._pending_config = None
+                self._timer = None
+            self._write(config)
 
-            config = self._pending_config
-            self._pending_config = None
-            self._timer = None
-
+    def _write(self, config: Config) -> None:
         try:
             with open(self.config_path) as f:
                 data = yaml.safe_load(f) or {}
@@ -492,10 +539,24 @@ class Persistence:
             data["control"]["heating_target_c"] = config.control.heating_target_c
             data["control"]["cooling_target_c"] = config.control.cooling_target_c
 
+            # The gateway address is persisted in the section the file already uses, so an old
+            # `gateway`-only file keeps loading with its own defaults.
+            if config.modbus.mode == "tcp":
+                section = "gateway" if "modbus" not in data and "gateway" in data else "modbus"
+                if not isinstance(data.get(section), dict):
+                    data[section] = {}
+                data[section]["host"] = config.modbus.host
+                data[section]["port"] = config.modbus.port
+
+            # Written in place, not replaced by rename: under Docker the file is a bind mount
             with open(self.config_path, "w") as f:
                 yaml.dump(data, f)
         except Exception as e:
-            logger.warning(f"Failed to persist config to {self.config_path}: {e}")
+            self._throttle.warning(
+                self.PERSIST_FAILED_KEY, "Failed to persist config to %s: %s", self.config_path, safe_text(e)
+            )
+        else:
+            self._throttle.clear(self.PERSIST_FAILED_KEY)
 
 
 class ConfigUpdater:

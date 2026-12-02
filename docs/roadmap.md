@@ -9,10 +9,11 @@ Planned changes, in order. Each becomes an OpenSpec change (`openspec/changes/<n
 | 003 | `modbus-client` | Async client: fixed block reads, request spacing, allowlisted writes with read-back, reconnect and backoff | done (implemented; to archive) |
 | 004 | `config-and-state` | Config loading and validation, `AppState`, debounced persistence of settings to `config.yaml` | done (implemented) |
 | 005 | `poll-loop` | Poll loop, immutable snapshots, command queue | planned |
-| 006 | `mqtt-discovery-sensors` | MQTT client, device and discovery payloads, read-only sensors and fault reporting | planned |
+| 006 | `mqtt-discovery-sensors` | MQTT client, device and discovery payloads, read-only sensors, fault reporting, diagnostic entities, and the settings entities (gateway host and port, poll interval; default 5 s) | in progress |
 | 007 | `mqtt-controls` | Power, operating mode, power mode and setpoint control from Home Assistant; climate entity | planned |
-| 008 | `diagnostics` | Diagnostic entities: connection state, error counters, last-poll age, firmware and model, app version | planned |
 
 Spec 001 comes first because every later change depends on knowing the map is right for this pump.
 
 `board-profiles` was added on 2026-11-29, when the reference unit's board turned out to be an MWH366-V9 and not an MWH216 / MWH298 (`docs/hardware/mwh366-v9.md`). It comes before the client so that everything after it is built on the right board's rules. Running the existing probe on the pump does not wait for it: its read shapes are legal on the MWH366.
+
+008 `diagnostics` was merged into 006 on 2026-12-02: the diagnostic entities share 006's discovery and state code, so a separate change would only split one module. The number is not reused. The poll interval defaults to 5 s (1 to 30 s).
