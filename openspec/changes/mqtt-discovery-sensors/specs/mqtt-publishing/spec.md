@@ -128,7 +128,7 @@ States with a defined set of values SHALL be `enum` sensors whose options come f
 
 #### Scenario: 6.1
 - **WHEN** the operating mode, power mode and active fault sensors are discovered
-- **THEN** each SHALL declare `device_class: enum` and an `options` list built from the selected board profile's value names and faults.
+- **THEN** each SHALL declare `device_class: enum` and an `options` list built from the selected board profile's value names and, for faults, `none` plus the profile's fault codes exactly as displayed (for example `E3`).
 
 #### Scenario: 6.2
 - **WHEN** a mode value is published
@@ -140,15 +140,20 @@ States with a defined set of values SHALL be `enum` sensors whose options come f
 
 #### Scenario: 6.4
 - **WHEN** more than one fault bit is set
-- **THEN** the fault sensor SHALL show the code at the lowest address, and its JSON attributes topic SHALL list every active code with its kind (failure or protection) and description.
+- **THEN** the fault sensor SHALL show the code at the lowest address exactly as the pump's display writes it (for example `E3`, `Eb`), and its JSON attributes topic SHALL list every active code with its kind (failure or protection) and description.
 
 #### Scenario: 6.5
 - **WHEN** no fault bit is set
-- **THEN** the fault sensor SHALL show `none`.
+- **THEN** the fault sensor SHALL show `none` and the fault description sensor SHALL show `No fault`.
 
 #### Scenario: 6.6
 - **WHEN** at least one fault bit is set
 - **THEN** a binary sensor with `device_class: problem` SHALL be `ON`, otherwise `OFF`.
+
+#### Scenario: 6.7
+
+- **WHEN** one or more fault bits are set
+- **THEN** the fault description sensor SHALL show the profile's short name (one or two words, for example `no flow`) of every active fault, lowest address first, joined with `, `.
 
 ### Requirement: Binary sensors (P7)
 

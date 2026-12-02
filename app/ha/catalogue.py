@@ -178,10 +178,11 @@ def build_catalogue(profile: BoardProfile) -> tuple[EntitySpec, ...]:
             "sensor",
             "Fault",
             device_class="enum",
-            options=("none", *(slug(f.code) for f in profile.faults.values())),
+            options=("none", *(f.code for f in profile.faults.values())),
             pump=True,
         )
     )
+    entities.append(_extra("fault_description", "sensor", "Fault description", pump=True))
     entities.append(_extra("fault_active", "binary_sensor", "Fault active", device_class="problem", pump=True))
     diag: Category = "diagnostic"
     entities += [

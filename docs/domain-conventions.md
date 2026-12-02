@@ -37,7 +37,7 @@ Built in `app/ha/`; not yet verified against a real Home Assistant or the pump. 
 - **Classes and units.** Each entity takes its device class, state class and unit from the register (°C, A, V, Hz, %, RPM). Compressor power is `apparent_power` in VA, named "Compressor power (estimated)", and exists only when current and PFC voltage were both read. Operating mode, power mode and fault are `enum` sensors; power, running and fault active use `power`, `running` and `problem`.
 - **Entity ids.** Discovery sets `default_entity_id` as `<component>.<node>_<key>`, with `unique_id` `fairland_<node>_<key>`. `object_id` is not used: Home Assistant 2026.4 ignores it.
 - **Disabled by default.** The `din*` and `out*` bits and registers whose evidence is community only.
-- **Fault.** The fault sensor shows the lowest-address active code as a slug, or `none`. Its attributes list every active fault (code, address, kind, description). Nothing about faults is published for a pass that did not read the fault block.
+- **Fault.** The fault sensor shows the lowest-address active code exactly as the pump's display writes it (`E3`, `Eb`), or `none`. The fault description sensor shows the short name of every active fault, lowest address first, joined with commas (`no flow`), or `No fault`. The fault sensor's attributes list every active fault (code, address, kind, description). Nothing about faults is published for a pass that did not read the fault block.
 - **Settings.** Gateway host, gateway port and poll interval are `text` and `number` (box) entities in the `config` category. All pump entities are read-only.
 ## Modbus
 

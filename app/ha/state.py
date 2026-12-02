@@ -14,7 +14,7 @@ from datetime import UTC, datetime
 from app.ha import topics
 from app.ha.catalogue import build_catalogue, slug
 from app.ha.ports import PollSnapshot
-from app.modbus.model import BoardProfile, Codec
+from app.modbus.model import BoardProfile, Codec, Fault
 
 PUMP_OFFLINE_AFTER = 3
 
@@ -130,6 +130,13 @@ def _enum_payload(profile: BoardProfile, key: str, value: float | int | bool) ->
     return slug(name) if name is not None else None
 
 
+def _fault_text(faults: list[Fault]) -> str:
+    """Short names of the active faults, lowest address first, or `No fault`."""
+    if not faults:
+        return "No fault"
+    return ", ".join(f.short or f.description for f in faults)
+
+
 def _fault_messages(node: str, snap: PollSnapshot) -> list[Message]:
     faults = sorted(snap.active_faults, key=lambda f: f.address)
     attrs = {
@@ -138,7 +145,8 @@ def _fault_messages(node: str, snap: PollSnapshot) -> list[Message]:
         ]
     }
     return [
-        Message(topics.state_topic(node, "sensor", "fault"), slug(faults[0].code) if faults else "none", False),
+        Message(topics.state_topic(node, "sensor", "fault"), faults[0].code if faults else "none", False),
+        Message(topics.state_topic(node, "sensor", "fault_description"), _fault_text(faults), False),
         Message(topics.fault_attributes(node), json.dumps(attrs), False),
         Message(topics.state_topic(node, "binary_sensor", "fault_active"), "ON" if faults else "OFF", False),
     ]

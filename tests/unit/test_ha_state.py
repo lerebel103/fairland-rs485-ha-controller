@@ -60,6 +60,7 @@ def values_only(messages: list[Message]) -> list[Message]:
     """Drop the fault entities, which are published for every snapshot whose fault block was read."""
     skip = {
         topics.state_topic(NODE, "sensor", "fault"),
+        topics.state_topic(NODE, "sensor", "fault_description"),
         topics.state_topic(NODE, "binary_sensor", "fault_active"),
         topics.fault_attributes(NODE),
     }
@@ -225,6 +226,7 @@ def test_unnamed_values_empty_cases():
 def test_no_faults_gives_none_empty_attributes_and_off():
     msgs = by_topic(build_state_messages(MWH366, NODE, snap({}), DIAG))
     assert msgs[topics.state_topic(NODE, "sensor", "fault")].payload == "none"
+    assert msgs[topics.state_topic(NODE, "sensor", "fault_description")].payload == "No fault"
     assert msgs[topics.state_topic(NODE, "binary_sensor", "fault_active")].payload == "OFF"
     attrs = msgs[topics.fault_attributes(NODE)]
     assert json.loads(attrs.payload) == {"active_faults": []}
@@ -235,11 +237,25 @@ def test_unread_fault_block_publishes_no_fault_topics():
     msgs = by_topic(build_state_messages(MWH366, NODE, snap({"inlet_temp": 20.0}, faults_read=False), DIAG))
     for t in (
         topics.state_topic(NODE, "sensor", "fault"),
+        topics.state_topic(NODE, "sensor", "fault_description"),
         topics.state_topic(NODE, "binary_sensor", "fault_active"),
         topics.fault_attributes(NODE),
     ):
         assert t not in msgs
     assert topic(MWH366, "inlet_temp") in msgs
+
+
+def test_fault_code_keeps_display_case():
+    e3 = MWH366.faults[51]
+    msgs = by_topic(build_state_messages(MWH366, NODE, with_faults({}, (e3,)), DIAG))
+    assert msgs[topics.state_topic(NODE, "sensor", "fault")].payload == "E3"
+    assert msgs[topics.state_topic(NODE, "sensor", "fault_description")].payload == "no flow"
+
+
+def test_every_fault_has_a_short_name_of_at_most_two_words():
+    for profile in (MWH298, MWH366):
+        for f in profile.faults.values():
+            assert f.short and len(f.short.split()) <= 2, f.code
 
 
 def test_read_fault_block_with_no_faults_still_publishes_none():
@@ -250,12 +266,12 @@ def test_read_fault_block_with_no_faults_still_publishes_none():
 
 
 def test_lowest_address_fault_wins_and_all_listed_in_attributes():
-    from app.ha.catalogue import slug
-
     f = faulty(MWH366, 3)
     s = with_faults({}, (f[2], f[0], f[1]))
     msgs = by_topic(build_state_messages(MWH366, NODE, s, DIAG))
-    assert msgs[topics.state_topic(NODE, "sensor", "fault")].payload == slug(f[0].code)
+    assert msgs[topics.state_topic(NODE, "sensor", "fault")].payload == f[0].code
+    text = msgs[topics.state_topic(NODE, "sensor", "fault_description")].payload
+    assert text == ", ".join(x.short for x in f)
     assert msgs[topics.state_topic(NODE, "binary_sensor", "fault_active")].payload == "ON"
     attrs = json.loads(msgs[topics.fault_attributes(NODE)].payload)["active_faults"]
     assert attrs == [
@@ -277,6 +293,7 @@ def test_every_enum_payload_is_in_entity_options(data):
     msgs = by_topic(build_state_messages(profile, NODE, with_faults(values, faults, faults_read), DIAG))
     fault_topics = {
         topics.state_topic(NODE, "sensor", "fault"),
+        topics.state_topic(NODE, "sensor", "fault_description"),
         topics.state_topic(NODE, "binary_sensor", "fault_active"),
         topics.fault_attributes(NODE),
     }

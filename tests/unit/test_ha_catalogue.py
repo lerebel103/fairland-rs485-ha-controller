@@ -149,10 +149,15 @@ def test_enum_options_are_slugs_of_value_names() -> None:
 
 def test_fault_enum_options() -> None:
     e = _by_key()["fault"]
-    codes = tuple(slug(f.code) for f in MWH366.faults.values())
+    codes = tuple(f.code for f in MWH366.faults.values())
     assert e.device_class == "enum"
     assert e.options == ("none", *codes)
     assert len(set(codes)) == len(codes)
+
+
+def test_fault_description_is_a_plain_pump_sensor() -> None:
+    e = _by_key()["fault_description"]
+    assert (e.component, e.device_class, e.options, e.pump, e.enabled_by_default) == ("sensor", None, None, True, True)
 
 
 @pytest.mark.parametrize(
