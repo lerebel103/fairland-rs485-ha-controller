@@ -18,6 +18,7 @@ class Keys:
     SETTING_INVALID = "setting_invalid"
     SETTING_RETAINED = "setting_retained"
     SETTING_UNKNOWN = "setting_unknown"
+    SETTING_REJECTED = "setting_rejected_by_store"
     PERSIST_FAILED = "settings_persist_failed"
     RECONNECT_FAILED = "settings_reconnect_failed"
     HOST_MISSING = "gateway_host_missing"

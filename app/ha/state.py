@@ -164,8 +164,6 @@ def build_state_messages(
             continue
         register = profile.register(spec.key)
         value = snap.values[spec.key]
-        if register.zero_means_unsupported and value == 0:
-            continue
         if register.codec is Codec.BOOL:
             payload: str | None = "ON" if value else "OFF"
         else:

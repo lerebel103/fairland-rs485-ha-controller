@@ -16,7 +16,7 @@ The app SHALL keep one MQTT session to the configured broker, mark itself online
 
 #### Scenario: 1.2
 - **WHEN** the connection is established and discovery and settings state have been published
-- **THEN** the app SHALL publish `online` retained on the app availability topic, and not before.
+- **THEN** the app SHALL publish `online` retained on the app availability topic, and not before. If no poll pass has been seen yet, it SHALL first publish `offline` retained on the pump availability topic, so an `online` left by an earlier run cannot make stale pump states look current.
 
 #### Scenario: 1.3
 - **WHEN** the connection to the broker is lost or cannot be made
@@ -91,8 +91,8 @@ Entities describing the pump SHALL be unavailable in Home Assistant while the pu
 - **THEN** the app SHALL publish nothing for that entity in that pass and SHALL NOT publish the strings `unavailable`, `unknown`, `None` or an empty payload as state.
 
 #### Scenario: 4.5
-- **WHEN** sensors are discovered
-- **THEN** each SHALL set `expire_after` to 10 times the poll interval in seconds, so that a silent gap makes it unavailable.
+- **WHEN** pump sensors and pump binary sensors are discovered
+- **THEN** each SHALL set `expire_after` to 10 times the poll interval in seconds, so that a silent gap, or a block that stops answering while others succeed, makes it unavailable instead of leaving a stale on/off state.
 
 #### Scenario: 4.6
 - **WHEN** diagnostic entities are discovered

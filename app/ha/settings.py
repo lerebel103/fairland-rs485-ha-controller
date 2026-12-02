@@ -15,7 +15,7 @@ from collections.abc import Awaitable, Callable
 from app.ha import topics
 from app.ha.discovery import HOST_PATTERN
 from app.ha.keys import Keys
-from app.ha.ports import GatewayPort, SettingsPort
+from app.ha.ports import GatewayPort, SettingRejectedError, SettingsPort
 from app.ha.state import Message
 from app.log_throttle import LogThrottle, safe_text
 
@@ -155,6 +155,14 @@ class SettingsHandler:
         if value == self._value(key):
             return self._echo(key)
 
+        try:
+            self._settings.update(**{_STORE_NAME[key]: value})
+        except SettingRejectedError as exc:
+            # The store refused it: keep the old value, tell Home Assistant, do not reconnect
+            self._throttle.warning(Keys.SETTING_REJECTED, "%s was refused by the config: %s", key, safe_text(exc))
+            return self._echo(key)
+        except Exception:
+            self._throttle.error(Keys.PERSIST_FAILED, "could not persist %s; the new value stays in effect", key)
         if key == HOST:
             self._host = value  # type: ignore[assignment]
         elif key == PORT:
@@ -162,10 +170,6 @@ class SettingsHandler:
         else:
             self._interval = value  # type: ignore[assignment]
         self.last_change = key
-        try:
-            self._settings.update(**{_STORE_NAME[key]: value})
-        except Exception:
-            self._throttle.error(Keys.PERSIST_FAILED, "could not persist %s; the new value stays in effect", key)
         if key in (HOST, PORT):
             self._schedule_reconnect()
         return self._echo(key)

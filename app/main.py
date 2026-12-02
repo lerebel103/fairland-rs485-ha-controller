@@ -113,7 +113,10 @@ class ConfigSettings:
         return self._config().control.poll_interval_s
 
     def update(self, **changes: str | int) -> None:
-        new = merge_config_update(self._config(), dict(changes))  # raises ConfigError if invalid
+        try:
+            new = merge_config_update(self._config(), dict(changes))
+        except ConfigError as exc:
+            raise ha_ports.SettingRejectedError(str(exc)) from exc
         self._updater.update_config(new)
         self._persistence.queue_save(new)
 
@@ -125,6 +128,8 @@ def _decoded_values(profile: BoardProfile, raw: Mapping[str, int | bool]) -> dic
             register = profile.register(key)
         except KeyError:
             continue
+        if register.zero_means_unsupported and value == 0:
+            continue  # raw 0 means the board does not support this register; decoded 0 may be a real value
         values[key] = codec.decode(register, value)
     return values
 

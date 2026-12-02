@@ -99,8 +99,11 @@ A valid change SHALL be persisted and take effect without restarting the app.
 - **THEN** the setting SHALL stay as entered, the pump SHALL become unavailable by the normal rule, and the gateway link diagnostic SHALL be `OFF`.
 
 #### Scenario: 4.6
-- **WHEN** persisting fails
+- **WHEN** persisting fails, including a later failure to write the file to disk
 - **THEN** the setting SHALL stay in effect for the running app, and the failure SHALL be logged through the throttle.
+#### Scenario: 4.7
+- **WHEN** the config refuses the value (for example a gateway host or port while the controller runs in serial mode)
+- **THEN** the setting SHALL keep its previous value, SHALL NOT trigger a gateway reconnect, the previous value SHALL be echoed back, and one throttled warning SHALL be logged.
 
 ### Requirement: Stale commands (S5)
 

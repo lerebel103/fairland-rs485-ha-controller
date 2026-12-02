@@ -809,3 +809,35 @@ async def test_a_serial_client_refuses_to_reconnect(serial_opens):
         await client.reconnect("gw", 4196)
     assert device.closed == 0 and client.connected
     assert len(opened) == 1
+
+
+async def test_a_poll_pass_spanning_a_gateway_change_is_discarded(tcp_opens):
+    """No snapshot may mix readings from two gateways: the pass is void and the rest is not read."""
+    opened, clients = tcp_opens
+    clock = FakeClock()
+    started, release = asyncio.Event(), asyncio.Event()
+    blocks = M366.poll_blocks
+
+    class GatedClient(FakeWritableClient):
+        async def _call(self, *args, **kwargs):
+            if len(self.calls) == 2:  # hold the pass after two blocks
+                started.set()
+                await release.wait()
+            return await super()._call(*args, **kwargs)
+
+    old = GatedClient(clock, [reply_for(b) for b in blocks])
+    new = FakeWritableClient(clock, [reply_for(b) for b in blocks])
+    clients.extend([old, new])
+    client = ModbusClient(M366, host="old-gw", sleep=clock.sleep, monotonic=clock.monotonic)
+    poll = asyncio.create_task(client.poll())
+    await started.wait()
+    switch = asyncio.create_task(client.reconnect("new-gw", 4196))
+    release.set()
+    snapshot = await poll
+    await switch
+    assert snapshot.values == {} and not snapshot.complete
+    assert all(b.outcome is Outcome.FAILED for b in snapshot.blocks)
+    assert len(snapshot.blocks) == len(blocks)
+    assert len(new.calls) == 0, "nothing of the void pass was read from the new gateway"
+    fresh = await client.poll()
+    assert fresh.complete and len(new.calls) == len(blocks)

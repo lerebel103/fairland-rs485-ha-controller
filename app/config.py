@@ -13,6 +13,7 @@ from typing import Any
 
 import yaml
 
+from app.log_throttle import LogThrottle, safe_text
 from app.modbus.boards import get_profile
 
 logger = logging.getLogger(__name__)
@@ -468,7 +469,9 @@ def merge_config_update(old: Config, update_dict: dict[str, Any]) -> Config:
 class Persistence:
     """Debounced persistence of config changes to config.yaml."""
 
-    def __init__(self, config_path: str, debounce_delay_s: float = 5.0) -> None:
+    PERSIST_FAILED_KEY = "config_persist_failed"
+
+    def __init__(self, config_path: str, debounce_delay_s: float = 5.0, throttle: LogThrottle | None = None) -> None:
         """Initialize persistence helper.
 
         Args:
@@ -480,6 +483,8 @@ class Persistence:
         self._pending_config: Config | None = None
         self._timer: Any = None
         self._lock = Lock()
+        self._write_lock = Lock()  # one write at a time; flush waits for a write already running
+        self._throttle = throttle or LogThrottle(logger)
 
     def queue_save(self, config: Config) -> None:
         """Queue a config save with debounce.
@@ -510,14 +515,16 @@ class Persistence:
 
     def _do_save(self) -> None:
         """Write the pending config to disk."""
-        with self._lock:
-            if self._pending_config is None:
-                return
+        with self._write_lock:
+            with self._lock:
+                if self._pending_config is None:
+                    return
+                config = self._pending_config
+                self._pending_config = None
+                self._timer = None
+            self._write(config)
 
-            config = self._pending_config
-            self._pending_config = None
-            self._timer = None
-
+    def _write(self, config: Config) -> None:
         try:
             with open(self.config_path) as f:
                 data = yaml.safe_load(f) or {}
@@ -541,10 +548,15 @@ class Persistence:
                 data[section]["host"] = config.modbus.host
                 data[section]["port"] = config.modbus.port
 
+            # Written in place, not replaced by rename: under Docker the file is a bind mount
             with open(self.config_path, "w") as f:
                 yaml.dump(data, f)
         except Exception as e:
-            logger.warning(f"Failed to persist config to {self.config_path}: {e}")
+            self._throttle.warning(
+                self.PERSIST_FAILED_KEY, "Failed to persist config to %s: %s", self.config_path, safe_text(e)
+            )
+        else:
+            self._throttle.clear(self.PERSIST_FAILED_KEY)
 
 
 class ConfigUpdater:

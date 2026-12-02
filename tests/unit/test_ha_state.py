@@ -110,14 +110,6 @@ def test_absent_values_publish_nothing():
     assert [m.topic for m in msgs] == [topic(MWH366, "inlet_temp")]
 
 
-def test_zero_means_unsupported_publishes_nothing():
-    reg = next(r for p in PROFILES.values() for r in p.registers if r.zero_means_unsupported)
-    profile = next(p for p in PROFILES.values() if p.has(reg.key) and p.register(reg.key) is reg)
-    assert values_only(build_state_messages(profile, NODE, snap({reg.key: 0}), DIAG)) == []
-    msgs = values_only(build_state_messages(profile, NODE, snap({reg.key: 5}), DIAG))
-    assert len(msgs) == 1
-
-
 def test_non_finite_floats_publish_nothing():
     for bad in (math.nan, math.inf, -math.inf):
         assert values_only(build_state_messages(MWH366, NODE, snap({"inlet_temp": bad}), DIAG)) == []

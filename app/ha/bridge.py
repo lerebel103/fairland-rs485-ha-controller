@@ -227,6 +227,13 @@ class HaBridge:
 
     def offer(self, snapshot: PollSnapshot) -> None:
         """Hand over the newest snapshot. Never blocks; an unpublished older one is replaced (P11.2)."""
+        # Link and diagnostics account for every pass, even one that is replaced before it is
+        # published, so an outage of the broker does not hide failed passes.
+        unnamed = unnamed_values(self._profile, snapshot)
+        if unnamed:
+            self._throttle.warning(Keys.UNNAMED, "raw value has no name in the board profile: %s", ", ".join(unnamed))
+        self._link = advance_link(self._link, snapshot)
+        self._diag = advance_diagnostics(self._diag, snapshot, len(unnamed))
         self._slot = snapshot
         self._event.set()
 
@@ -357,17 +364,14 @@ class HaBridge:
             await self._pub(session, topic, json.dumps(payload), retain=True)
 
     async def _publish_cached(self, session: MqttSession) -> None:
-        if self._cache_avail is not None:
-            await self._send_all(session, [self._cache_avail])
-            self._pump_sent = self._cache_avail.payload
+        if self._cache_avail is None:
+            # No pass yet: overwrite whatever `online` a previous run left retained (the link starts offline)
+            self._cache_avail = availability_message(self._node, self._link.online)
+        await self._send_all(session, [self._cache_avail])
+        self._pump_sent = self._cache_avail.payload
         await self._send_all(session, self._cache_state)
 
     async def _process(self, session: MqttSession, snapshot: PollSnapshot) -> None:
-        unnamed = unnamed_values(self._profile, snapshot)
-        if unnamed:
-            self._throttle.warning(Keys.UNNAMED, "raw value has no name in the board profile: %s", ", ".join(unnamed))
-        self._link = advance_link(self._link, snapshot)
-        self._diag = advance_diagnostics(self._diag, snapshot, len(unnamed))
         self._cache_state = build_state_messages(self._profile, self._node, snapshot, self._diag)
         self._cache_avail = availability_message(self._node, self._link.online)
         if self._cache_avail.payload != self._pump_sent:

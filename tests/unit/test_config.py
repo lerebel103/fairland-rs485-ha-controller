@@ -1,5 +1,6 @@
 """Tests for config loading, validation, and updates."""
 
+import logging
 import tempfile
 from pathlib import Path
 from threading import Thread
@@ -824,3 +825,53 @@ def test_flush_writes_a_pending_save_at_once(temp_config_file, valid_config_dict
     persistence.flush()
     assert load_config(temp_config_file).control.poll_interval_s == 3
     persistence.flush()  # nothing pending: harmless
+
+
+# --- saves are serialised, and failures are throttled ------------------------------------------------
+
+
+def test_flush_waits_for_a_save_that_is_already_writing(temp_config_file, valid_config_dict, monkeypatch):
+    import threading
+
+    with open(temp_config_file, "w") as f:
+        yaml.dump(valid_config_dict, f)
+    new = merge_config_update(load_config(temp_config_file), {"poll_interval_s": 4})
+    persistence = Persistence(temp_config_file, debounce_delay_s=60.0)
+    writing, release = threading.Event(), threading.Event()
+    real_dump = yaml.dump
+
+    def slow_dump(*args, **kwargs):
+        writing.set()
+        release.wait(5)
+        return real_dump(*args, **kwargs)
+
+    monkeypatch.setattr("app.config.yaml.dump", slow_dump)
+    persistence.queue_save(new)
+    timer_save = threading.Thread(target=persistence._do_save)  # what the debounce timer runs
+    timer_save.start()
+    assert writing.wait(5)
+    flushed = threading.Event()
+    flusher = threading.Thread(target=lambda: (persistence.flush(), flushed.set()))
+    flusher.start()
+    assert not flushed.wait(0.3), "flush returned while a save was still writing"
+    release.set()
+    assert flushed.wait(5)
+    timer_save.join()
+    assert load_config(temp_config_file).control.poll_interval_s == 4
+
+
+def test_repeated_save_failures_log_one_line_and_one_recovery(tmp_path, valid_config_dict, caplog):
+    path = tmp_path / "missing-dir" / "config.yaml"  # unwritable: the directory does not exist
+    config = merge_config_update(load_config(_write(tmp_path, valid_config_dict)), {"poll_interval_s": 6})
+    persistence = Persistence(str(path), debounce_delay_s=0.0)
+    with caplog.at_level(logging.WARNING, logger="app.config"):
+        for _ in range(200):
+            persistence._pending_config = config
+            persistence._do_save()
+    assert len([r for r in caplog.records if "Failed to persist" in r.getMessage()]) == 1
+
+
+def _write(tmp_path, data):
+    path = tmp_path / "c.yaml"
+    path.write_text(yaml.dump(data))
+    return str(path)

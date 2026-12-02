@@ -212,13 +212,44 @@ def test_settings_update_applies_and_queues_a_save(tmp_path):
 
 
 def test_an_invalid_settings_update_changes_nothing(tmp_path):
-    from app.config import ConfigError
+    from app.ha.ports import SettingRejectedError
 
     persistence = FakePersistence()
     settings = ConfigSettings(seeded_updater(tmp_path), persistence)
-    with pytest.raises(ConfigError):
+    with pytest.raises(SettingRejectedError):
         settings.update(poll_interval_s=99)
     assert settings.poll_interval_s == 5 and persistence.saved == []
+
+
+def test_gateway_edits_in_serial_mode_are_refused_not_applied(tmp_path):
+    from app.config import ConfigUpdater, load_config
+    from app.ha.ports import SettingRejectedError
+
+    device = tmp_path / "ttyUSB0"
+    device.touch()
+    updater = ConfigUpdater()
+    updater.update_config(load_config(write_config(tmp_path, modbus={"mode": "serial", "serial_port": str(device)})))
+    persistence = FakePersistence()
+    with pytest.raises(SettingRejectedError):
+        ConfigSettings(updater, persistence).update(gateway_host="gw.local")
+    assert persistence.saved == []
+
+
+def test_a_raw_zero_on_a_zero_means_unsupported_register_is_dropped_before_decoding():
+    """Raw 0 is the board's 'not supported'; raw 60 decodes to a real 0 degrees and is kept."""
+    key = next(r.key for r in M298.registers if r.zero_means_unsupported)
+    register = M298.register(key)
+    assert register.codec.value == "temp_type1"  # raw 0 would decode to -30, raw 60 to 0
+    unsupported = adapt_snapshot(M298, client_snapshot([], {key: 0}), 0.1)
+    assert key not in unsupported.values
+    real_zero = adapt_snapshot(M298, client_snapshot([], {key: 60}), 0.1)
+    assert real_zero.values[key] == 0.0
+
+
+def test_an_unconfirmed_block_does_not_count_as_a_successful_read():
+    unconfirmed = BlockResult(BlockSpec(H, 0, 3), Outcome.OK, values=(1, 2, 3), unconfirmed=True)
+    adapted = adapt_snapshot(M366, client_snapshot([unconfirmed, ok_block(H, 3, [1, 2, 3])], {}), 0.1)
+    assert (adapted.blocks_ok, adapted.blocks_failed) == (1, 1)
 
 
 # ---- run and shutdown --------------------------------------------------------------------------

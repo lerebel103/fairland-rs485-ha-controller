@@ -73,7 +73,7 @@ def _payload(
         p["enabled_by_default"] = False
     if spec.options is not None:
         p["options"] = list(spec.options)
-    if spec.component == "sensor" and spec.pump:
+    if spec.component in ("sensor", "binary_sensor") and spec.pump:
         p["expire_after"] = EXPIRE_FACTOR * interval_s
     if spec.category == "config":
         p["state_topic"] = topics.setting_state(node, spec.key)

@@ -140,6 +140,7 @@ class ModbusClient:
         self._now = now
 
         self._lock = asyncio.Lock()
+        self._address_changes = 0  # counts `reconnect` calls; a poll pass spanning one is discarded
         self._client: ModbusLink | None = None
         self._last_end: float | None = None
         self._next_attempt_at = 0.0
@@ -169,6 +170,7 @@ class ModbusClient:
             raise ValueError("a serial client has no gateway address to change")
         async with self._lock:
             self._drop()
+            self._address_changes += 1
             self._host = host
             self._port = port
             self._next_attempt_at = 0.0
@@ -190,10 +192,15 @@ class ModbusClient:
             return await self._read_locked(_spec(block))
 
     async def poll(self) -> PollSnapshot:
-        """Read every block of the poll plan, in order, and return what answered cleanly."""
+        """Read every block of the poll plan, in order, and return what answered cleanly.
+
+        A `reconnect` during the pass makes the whole pass void: its readings came from two
+        gateways, so none is returned and the rest of the pass is not read.
+        """
         taken_at = self._now()
         async with self._lock:
             self._flush_stale_stream()
+        changes = self._address_changes
         results: list[BlockResult] = []
         lost = False
         for block in self._profile.poll_blocks:
@@ -202,9 +209,14 @@ class ModbusClient:
                 results.append(_failed(spec, FailReason.CONNECTION_LOST))
                 continue
             async with self._lock:
-                result = await self._read_locked(spec)
+                if self._address_changes != changes:
+                    result = _failed(spec, FailReason.CONNECTION_LOST)
+                else:
+                    result = await self._read_locked(spec)
             lost = result.reason is FailReason.CONNECTION_LOST
             results.append(result)
+        if self._address_changes != changes:
+            results = [_failed(_spec(block), FailReason.CONNECTION_LOST) for block in self._profile.poll_blocks]
         return self._snapshot(results, taken_at)
 
     def _snapshot(self, results: list[BlockResult], taken_at: datetime) -> PollSnapshot:

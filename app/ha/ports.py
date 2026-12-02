@@ -21,13 +21,17 @@ class PollSnapshot:
     faults_read: bool  # fault block read this pass
 
 
+class SettingRejectedError(ValueError):
+    """The settings store refused a value (for example gateway edits in serial mode); nothing changed."""
+
+
 class SettingsPort(Protocol):
     gateway_host: str | None
     gateway_port: int
     poll_interval_s: int
 
     def update(self, **changes: str | int) -> None:
-        """Schedule debounced persistence."""
+        """Apply and schedule debounced persistence. Raise `SettingRejectedError` if the store refuses the value."""
         ...
 
 

@@ -207,12 +207,13 @@ async def test_snapshot_publishing_qos_and_retention(env: Env) -> None:
     env.bridge.offer(snap(22.0, ok=1))
     await env.until(lambda: env.mqtt.published(INLET))
     assert env.mqtt.published(INLET) == [("22.0", 0, False)]  # sensor state: not retained (P3.1)
-    assert env.mqtt.published(PUMP_AVAIL) == [("online", 1, True)]  # availability: retained (P3.3)
+    # availability: retained (P3.3)
+    assert env.mqtt.published(PUMP_AVAIL) == [("offline", 1, True), ("online", 1, True)]
     diag = [p for p in env.mqtt.publishes if p[0].startswith(f"fairland/{NODE}/diagnostic/")]
     assert diag and all(p[3] is False for p in diag)
     env.bridge.offer(snap(23.0))
     await env.until(lambda: len(env.mqtt.published(INLET)) == 2)
-    assert len(env.mqtt.published(PUMP_AVAIL)) == 1  # only on change
+    assert len(env.mqtt.published(PUMP_AVAIL)) == 2  # offline at startup, online once; then only on change
 
 
 async def test_pump_availability_goes_offline_after_three_failed_passes(env: Env) -> None:
@@ -220,11 +221,11 @@ async def test_pump_availability_goes_offline_after_three_failed_passes(env: Env
     await env.online()
     failed = topics.diagnostic_state(NODE, "failed_passes")
     env.bridge.offer(snap())
-    await env.until(lambda: env.mqtt.published(PUMP_AVAIL))
+    await env.until(lambda: ("online", 1, True) in env.mqtt.published(PUMP_AVAIL))
     for n in range(1, 4):
         env.bridge.offer(snap(ok=0))
         await env.until(lambda n=n: len(env.mqtt.published(failed)) == n + 1)
-    assert env.mqtt.published(PUMP_AVAIL) == [("online", 1, True), ("offline", 1, True)]
+    assert env.mqtt.published(PUMP_AVAIL) == [("offline", 1, True), ("online", 1, True), ("offline", 1, True)]
 
 
 async def test_unnamed_enum_value_is_counted_as_decode_error(env: Env) -> None:
@@ -543,3 +544,30 @@ async def test_connecting_and_the_first_state_are_logged_once_without_the_passwo
     assert text.count("published the first heat pump state") == 1
     assert text.count("heat pump is online") == 1
     assert "s3cret-pw" not in text
+
+
+# ---- review fixes: retained availability and poll accounting ---------------------------------------
+
+
+async def test_startup_overwrites_a_retained_pump_online_before_announcing_the_app(env: Env) -> None:
+    env.start()
+    await env.online()
+    sent = [(t, p) for t, p, _q, _r in env.mqtt.publishes if t in (PUMP_AVAIL, AVAIL)]
+    assert sent == [(PUMP_AVAIL, "offline"), (AVAIL, "online")]
+
+
+async def test_failed_passes_during_a_broker_outage_are_all_counted() -> None:
+    e = Env()
+    failed = topics.diagnostic_state(NODE, "failed_passes")
+    e.start()
+    await e.online()
+    e.bridge.offer(snap())
+    await e.until(lambda: ("online", 1, True) in e.mqtt.published(PUMP_AVAIL))
+    e.mqtt.fail_next_publish()  # the broker goes away
+    e.bridge.offer(snap(ok=0))
+    await e.until(lambda: e.mqtt.connects >= 2)
+    for _ in range(2):  # more failed passes arrive while the newest replaces the one before
+        e.bridge.offer(snap(ok=0))
+    await e.until(lambda: e.mqtt.published(PUMP_AVAIL)[-1][0] == "offline")
+    assert e.mqtt.published(failed)[-1][0] == "3"
+    await e.stop()

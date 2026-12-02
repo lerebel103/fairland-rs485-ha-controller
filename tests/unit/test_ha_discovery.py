@@ -118,10 +118,10 @@ def test_diagnostics_list_only_app_topic(entries):
         assert p["state_topic"] == topics.diagnostic_state(NODE, spec.key.removeprefix("diag_"))
 
 
-def test_expire_after_only_on_pump_sensors(entries):
+def test_expire_after_on_pump_sensors_and_binary_sensors_only(entries):
     for spec in build_catalogue(MWH366):
         p = entries[spec.key][1]
-        if spec.component == "sensor" and spec.pump:
+        if spec.component in ("sensor", "binary_sensor") and spec.pump:
             assert p["expire_after"] == 10 * INTERVAL, spec.key
         else:
             assert "expire_after" not in p, spec.key
@@ -152,7 +152,8 @@ def test_compressor_power_estimate(entries):
 
 def test_absent_optional_fields_are_omitted(entries):
     p = entries["compressor_demand"][1]
-    for k in ("device_class", "unit_of_measurement", "state_class", "options", "entity_category", "expire_after"):
+    assert p["expire_after"] == 10 * INTERVAL  # a stale on/off state must not look current
+    for k in ("device_class", "unit_of_measurement", "state_class", "options", "entity_category"):
         assert k not in p
 
 

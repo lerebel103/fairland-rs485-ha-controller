@@ -352,3 +352,23 @@ def test_keys_class_is_reexported_from_settings_module() -> None:
     from app.ha.keys import Keys
 
     assert settings.Keys is Keys
+
+
+async def test_a_value_the_store_refuses_is_not_applied_echoed_or_reconnected(caplog):
+    """A refusal (e.g. gateway edits in serial mode) is not a persistence failure: nothing changes."""
+    from app.ha.ports import SettingRejectedError
+
+    caplog.set_level(logging.WARNING)
+    handler, settings, gateway, _ = _make()
+
+    def refuse(**_c):
+        raise SettingRejectedError("gateway_port: cannot be updated in serial mode")
+
+    settings.update = refuse
+    before = handler.port
+    out = await handler.handle(_cmd("gateway_port"), b"502", False)
+    await _settle(handler)
+    assert handler.port == before and handler.last_change is None
+    assert [m.payload for m in out] == [str(before)]  # the old value is echoed back
+    assert gateway.reconnects == []
+    assert any("refused" in r.getMessage() for r in caplog.records)
