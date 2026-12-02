@@ -4,12 +4,12 @@ Planned changes, in order. Each becomes an OpenSpec change (`openspec/changes/<n
 
 | # | Change name | Purpose | Status |
 |---|---|---|---|
-| 001 | `readonly-probe` | A read-only command-line probe that reads every block through the gateway and prints raw and decoded values, to verify the map on the AXCR21V | done (archived; PR open) |
+| 001 | `readonly-probe` | A read-only command-line probe that reads every block through the gateway and prints raw and decoded values, to verify the map on the AXCR21V | done (archived) |
 | 002 | `board-profiles` | Board families as selectable profiles (registers, read rules, mode values, faults, write allowlist); an MWH366 profile for the reference unit; the probe reads the selected board | done (archived) |
-| 003 | `modbus-client` | Async client: fixed block reads, request spacing, allowlisted writes with read-back, reconnect and backoff | done (implemented; to archive) |
-| 004 | `config-and-state` | Config loading and validation, `AppState`, debounced persistence of settings to `config.yaml` | done (implemented) |
-| 005 | `poll-loop` | Poll loop, immutable snapshots, command queue | planned |
-| 006 | `mqtt-discovery-sensors` | MQTT client, device and discovery payloads, read-only sensors, fault reporting, diagnostic entities, and the settings entities (gateway host and port, poll interval; default 5 s) | in progress |
+| 003 | `modbus-client` | Async client: fixed block reads, request spacing, allowlisted writes with read-back, reconnect and backoff | done (archived) |
+| 004 | `config-and-state` | Config loading and validation, `AppState`, debounced persistence of settings to `config.yaml` | done (archived) |
+| 005 | `poll-loop` | Poll loop, immutable snapshots, command queue | done (archived) |
+| 006 | `mqtt-discovery-sensors` | MQTT client, device and discovery payloads, read-only sensors, fault reporting, diagnostic entities, and the settings entities (gateway host and port, poll interval; default 5 s) | done (archived) |
 | 007 | `mqtt-controls` | Power, operating mode, power mode and setpoint control from Home Assistant; climate entity | planned |
 
 Spec 001 comes first because every later change depends on knowing the map is right for this pump.
