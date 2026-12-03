@@ -407,19 +407,33 @@ class _Runner:
             )
             if last is None and w.outcome is Outcome.OK:
                 why = f"read-back failed ({_why(back)})"
-            return self._manual(register, original, last, why)
+            trusted = back.outcome is Outcome.OK and back.values is not None and not back.unconfirmed
+            left = self._changes(spec, baseline, back.values, offset) if trusted and back.values else ()
+            return self._manual(register, original, last, why, left)
         assert back.values is not None
         left = self._changes(spec, baseline, back.values, offset)
+        self._record_left(spec, left)
+        return RestoreCheck(True, last, left)
+
+    def _record_left(self, spec: BlockSpec, left: tuple[SideEffect, ...]) -> None:
         for effect in left:
             self.manual.append(ManualAction(effect.name, spec.table, effect.address, effect.before, effect.after))
         if left:
             self.end = self.end or RunEnd.ABORTED_RESTORE
-        return RestoreCheck(True, last, left)
 
-    def _manual(self, register: Register, original: int, last: int | None, reason: str) -> RestoreCheck:
+    def _manual(
+        self,
+        register: Register,
+        original: int,
+        last: int | None,
+        reason: str,
+        left: tuple[SideEffect, ...] = (),
+    ) -> RestoreCheck:
         self.manual.append(ManualAction(register.key, register.table, register.address, original, last))
         self.end = self.end or RunEnd.ABORTED_RESTORE
-        return RestoreCheck(False, last, reason=reason)
+        for effect in left:
+            self.manual.append(ManualAction(effect.name, register.table, effect.address, effect.before, effect.after))
+        return RestoreCheck(False, last, left, reason=reason)
 
 
 def _why(result: BlockResult | WriteOutcome) -> str:

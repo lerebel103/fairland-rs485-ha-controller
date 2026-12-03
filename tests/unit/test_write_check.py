@@ -302,6 +302,20 @@ def test_a_neighbour_left_changed_after_restore_is_a_manual_action():
     assert exit_status(run) == EXIT_NOT_RESTORED
 
 
+def test_a_failed_restore_still_reports_a_neighbour_left_changed():
+    def after(p, t, a, v):
+        if (t, a) == (H, 0):
+            p.image[(H, 2)] = 120
+
+    pump, clock = pump_for(after_write=after, refuse=lambda t, a, v: 3 if (t, a, v) == (H, 0, 0) else None)
+    run = go(pump, clock, keys=("operating_mode",))
+    restore = by_key(run, "operating_mode").restore
+    assert restore is not None and not restore.confirmed
+    assert [(e.name, e.before, e.after) for e in restore.left_changed] == [("target_temp_auto", 112, 120)]
+    assert ManualAction("target_temp_auto", H, 2, 112, 120) in run.manual_actions
+    assert exit_status(run) == EXIT_NOT_RESTORED
+
+
 def test_rtu_reads_after_a_timeout_cannot_confirm():
     # Requests: 0 read, 1 write 1, 2 read (timeout), 3 read settled, ...
     pump, clock = pump_for(fail_at={2: "no_reply"})

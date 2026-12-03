@@ -126,8 +126,15 @@ class WriteCheckLink:
             result = BlockResult(spec, Outcome.FAILED, reason=FailReason.CONNECTION_LOST)
         except ModbusException:
             result = BlockResult(spec, Outcome.FAILED, reason=FailReason.NO_REPLY)
+        except BaseException:
+            await self._after_unexpected()
+            raise
         else:
-            result = classify_reply(spec, reply)
+            try:
+                result = classify_reply(spec, reply)
+            except BaseException:
+                await self._after_unexpected()
+                raise
             if result.outcome is Outcome.OK and self._order_matched and self._timed_out_before:
                 result = BlockResult(spec, Outcome.OK, values=result.values, unconfirmed=True)
         await self._after(result.outcome, result.reason)
@@ -155,9 +162,17 @@ class WriteCheckLink:
             outcome = WriteOutcome(table, address, raw, Outcome.FAILED, reason=FailReason.CONNECTION_LOST)
         except ModbusException:
             outcome = WriteOutcome(table, address, raw, Outcome.FAILED, reason=FailReason.NO_REPLY)
+        except BaseException:
+            await self._after_unexpected()
+            raise
         else:
-            if reply.isError():
-                code = reply.exception_code
+            try:
+                is_error = reply.isError()
+                code = reply.exception_code if is_error else None
+            except BaseException:
+                await self._after_unexpected()
+                raise
+            if is_error:
                 if code in GATEWAY_EXCEPTION_CODES:
                     outcome = WriteOutcome(
                         table, address, raw, Outcome.FAILED, reason=FailReason.GATEWAY_EXCEPTION, exception_code=code
@@ -176,6 +191,12 @@ class WriteCheckLink:
             remaining = self._min_gap_s - (self._monotonic() - self._last_end)
             if remaining > 0:
                 await self._sleep(remaining)
+
+    async def _after_unexpected(self) -> None:
+        """An exception the link cannot classify: keep the spacing and the quiet time for the recovery write."""
+        self._last_end = self._monotonic()
+        self._timed_out_before = True
+        await self._sleep(QUIET_AFTER_FAILURE_S)
 
     async def _after(self, outcome: Outcome, reason: FailReason | None) -> None:
         self._last_end = self._monotonic()
