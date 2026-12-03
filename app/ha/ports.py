@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol
@@ -37,3 +37,13 @@ class SettingsPort(Protocol):
 
 class GatewayPort(Protocol):
     async def reconnect(self, host: str, port: int) -> None: ...
+
+
+class CommandRejectedError(Exception):
+    """The command queue refused the command (queue full or refused); nothing was queued."""
+
+
+class CommandPort(Protocol):
+    def enqueue_all(self, commands: Sequence[tuple[str, bool | int | float]]) -> None:
+        """Queue writes, in order, for the poll loop, all or none. Raise `CommandRejectedError` if not queued."""
+        ...

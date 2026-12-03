@@ -11,7 +11,7 @@ import re
 from dataclasses import dataclass
 from typing import Literal
 
-from app.modbus.model import BoardProfile, Codec, Evidence, Register
+from app.modbus.model import BoardProfile, Codec, Evidence, Register, Verification
 
 Component = Literal["sensor", "binary_sensor", "text", "number"]
 StateClass = Literal["measurement", "total_increasing"]
@@ -98,12 +98,61 @@ EXCLUDED_KEYS: frozenset[str] = frozenset(
     }
 )
 
+NO_FAULT = "No fault"  # the fault sensor when no fault bit is set (P6.5); "None" would read as unknown in HA
+
+# Day-to-day pump entities (change entity-categories, maintainer 2026-12-03). Every other register
+# entity is a diagnostic. The last six are only built when the profile has no control for them.
+STANDARD_KEYS: frozenset[str] = frozenset(
+    {
+        "inlet_temp",
+        "outlet_temp",
+        "ambient_temp",
+        "compressor_current",
+        "running",
+        "defrosting",
+        "power",
+        "operating_mode",
+        "power_mode",
+        "target_temp_auto",
+        "target_temp_heating",
+        "target_temp_cooling",
+    }
+)
+
+# Registers a control can show (switch, selects, numbers, climate): their sensor would repeat it.
+CONTROL_KEYS: frozenset[str] = frozenset({"power", "operating_mode", "power_mode"})
+
+
+def controlled_keys(profile: BoardProfile) -> frozenset[str]:
+    """Registers this profile shows through a control, so no sensor is built for them (P8.7)."""
+    candidates = CONTROL_KEYS | frozenset(profile.setpoint_by_operating_mode.values())
+    return frozenset(k for k in candidates if profile.has(k) and profile.may_write(k))
+
+
 _NAMES = {
     "operating_mode": "Operating mode",
     "power_mode": "Power mode",
     "power": "Power",
     "running": "Running",
 }
+
+
+def label(text: str) -> str:
+    """What Home Assistant shows for a value name, e.g. 'super silence' -> 'Super silence'.
+
+    MQTT select options, climate presets and enum states are shown exactly as published (spec P6.2).
+    """
+    text = " ".join(text.replace("_", " ").split())
+    return text[:1].upper() + text[1:]
+
+
+_CODE_SUFFIX = re.compile(r"\s*\(AIN\d+\)$")
+_DIN_OUT = re.compile(r"\b(?:DIN|OUT)(\d+)$")
+
+
+def display_name(name: str) -> str:
+    """An entity name without board codes: 'Water inlet temperature (AIN1)' -> 'Water inlet temperature' (P6.8)."""
+    return _DIN_OUT.sub(r"\1", _CODE_SUFFIX.sub("", name))
 
 
 def slug(text: str) -> str:
@@ -117,20 +166,21 @@ def _register_entity(profile: BoardProfile, r: Register) -> EntitySpec:
     options: tuple[str, ...] | None = None
     if names is not None:
         component: Component = "sensor"
-        options = tuple(slug(n) for n in names.values())
+        options = tuple(label(n) for n in names.values())
     elif r.codec is Codec.BOOL:
         component = "binary_sensor"
     else:
         component = "sensor"
-    hidden = r.evidence is Evidence.COMMUNITY or r.key.startswith(("din", "out"))
+    standard = r.key in STANDARD_KEYS
+    hidden = not standard and (r.evidence is Evidence.COMMUNITY or r.key.startswith(("din", "out")))
     return EntitySpec(
         key=r.key,
         component=component,
-        name=_NAMES.get(r.key, r.name),
+        name=_NAMES.get(r.key, display_name(r.name)),
         unit=r.unit or None if component == "sensor" and options is None else None,
         device_class=device_class,
         state_class=state_class,
-        category=None,
+        category=None if standard else "diagnostic",
         enabled_by_default=not hidden,
         options=options,
         pump=True,
@@ -155,8 +205,9 @@ def _extra(
 def build_catalogue(profile: BoardProfile) -> tuple[EntitySpec, ...]:
     """All entities for this profile. Raises ValueError for a register that is neither mapped nor excluded."""
     entities: list[EntitySpec] = []
+    controlled = controlled_keys(profile)
     for r in profile.registers:
-        if r.key in EXCLUDED_KEYS:
+        if r.key in EXCLUDED_KEYS or r.key in controlled:
             continue
         if r.key not in KEY_CLASSES:
             raise ValueError(f"{profile.key}: register '{r.key}' is neither in KEY_CLASSES nor in EXCLUDED_KEYS")
@@ -178,7 +229,7 @@ def build_catalogue(profile: BoardProfile) -> tuple[EntitySpec, ...]:
             "sensor",
             "Fault",
             device_class="enum",
-            options=("none", *(f.code for f in profile.faults.values())),
+            options=(NO_FAULT, *(f.code for f in profile.faults.values())),
             pump=True,
         )
     )
@@ -200,14 +251,13 @@ def build_catalogue(profile: BoardProfile) -> tuple[EntitySpec, ...]:
         _extra("diag_failed_passes", "sensor", "Consecutive failed passes", state_class=_M, category=diag),
         _extra("diag_read_failures", "sensor", "Total read failures", state_class="total_increasing", category=diag),
         _extra("diag_decode_errors", "sensor", "Total decode errors", state_class="total_increasing", category=diag),
-        _extra("diag_app_version", "sensor", "App version", category=diag),
         _extra("diag_board", "sensor", "Board profile", category=diag),
         _extra(
             "diag_verification",
             "sensor",
             "Profile verification",
             device_class="enum",
-            options=("verified", "unverified"),
+            options=(label(Verification.VERIFIED.value), label(Verification.UNVERIFIED.value)),
             category=diag,
         ),
     ]

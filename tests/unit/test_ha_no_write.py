@@ -1,6 +1,8 @@
 """The Home Assistant side cannot write to the pump (spec P10.1, P10.2). No network, no hardware.
 
-P10.1: a gateway fake that records and rejects every use except `reconnect` is handed to the
+P10.1: the command port is a fake that records its calls. Whatever arrives on any topic, the only
+calls are `enqueue` of a key that `profile.may_write` accepts, with a value that passed validation.
+A gateway fake that records and rejects every use except `reconnect` is handed to the
 settings handler, and random MQTT messages are fed to the bridge's incoming-message path.
 The bridge logs and swallows handler exceptions, so the fake records each forbidden use in a
 list that the test asserts empty; raising inside the fake alone would not be seen.
@@ -30,10 +32,11 @@ from hypothesis import strategies as st
 
 from app.ha import topics
 from app.ha.bridge import BrokerConfig, HaBridge
+from app.ha.controls import ControlHandler, build_controls
 from app.ha.settings import SettingsHandler
 from app.log_throttle import LogThrottle
 from app.modbus.boards.mwh366 import PROFILE
-from tests.unit.fakes import FakeIncoming, FakeMqtt, FakeSettings
+from tests.unit.fakes import FakeCommands, FakeIncoming, FakeMqtt, FakeSettings
 
 NODE = "pool_heat_pump"
 KEYS = ("gateway_host", "gateway_port", "poll_interval")
@@ -150,6 +153,104 @@ def test_strict_gateway_records_other_use() -> None:
     with pytest.raises(AssertionError):
         gateway.write_coil  # noqa: B018
     assert gateway.forbidden == ["write_coil"]
+
+
+# --- P10.1: the command port ------------------------------------------------------------------
+
+CONTROL_KEYS = (
+    "power",
+    "operating_mode",
+    "power_mode",
+    "target_temp_auto",
+    "target_temp_heating",
+    "target_temp_cooling",
+)
+CLIMATE_KEYS = ("climate/mode", "climate/temperature", "climate/preset")
+CONTROL_COMMANDS = [topics.control_command(NODE, k) for k in (*CONTROL_KEYS, *CLIMATE_KEYS)]
+OBSERVED = {
+    "power": False,
+    "operating_mode": 1,
+    "power_mode": 0,
+    "target_temp_auto": 25.0,
+    "target_temp_heating": 28.0,
+    "target_temp_cooling": 22.0,
+}
+RANGES = {spec.key: (spec.minimum, spec.maximum) for spec in build_controls(PROFILE) if spec.component == "number"}
+control_topic_st = st.one_of(st.sampled_from(CONTROL_COMMANDS), topic_st)
+control_payload_st = st.one_of(
+    payload_st,
+    st.sampled_from(
+        [b"ON", b"OFF", b"off", b"auto", b"heat", b"cool", b"Smart", b"Silence", b"Super silence", b"Turbo", b"turbo"]
+    ),
+    st.integers(-5, 60).map(lambda n: str(n).encode()),
+    st.floats(allow_nan=True, allow_infinity=True).map(lambda f: repr(f).encode()),
+)
+
+
+async def _drive_controls(messages: list[FakeIncoming]) -> FakeCommands:
+    commands = FakeCommands()
+    mqtt = FakeMqtt()
+    app_settings = FakeSettings(gateway_host="gw.local")
+    throttle = LogThrottle(logging.getLogger("test.no_write"))
+    handler = SettingsHandler(app_settings, StrictGateway(), NODE, throttle=throttle, sleep=_no_sleep)  # type: ignore[arg-type]
+    controls = ControlHandler(PROFILE, NODE, commands, throttle=throttle)
+    controls.observe(OBSERVED, True)
+    bridge = HaBridge(
+        PROFILE,
+        NODE,
+        "0.0.0",
+        BrokerConfig("broker.local", 1883, None, None),
+        mqtt,
+        handler,
+        app_settings,
+        control_handler=controls,
+        throttle=throttle,
+        sleep=_no_sleep,
+        rng=lambda: 0.0,
+    )
+    for message in messages:
+        await bridge._on_message(mqtt, message)
+    await handler.aclose()
+    return commands
+
+
+def _check_calls(commands: FakeCommands) -> None:
+    for key, value in commands.calls:
+        assert PROFILE.may_write(key), key
+        if key == "power":
+            assert isinstance(value, bool)
+        elif key in ("operating_mode", "power_mode"):
+            assert isinstance(value, int) and not isinstance(value, bool)
+            assert value in PROFILE.value_names[key]
+        else:
+            low, high = RANGES[key]
+            assert isinstance(value, float)
+            assert low <= value <= high
+
+
+@settings(max_examples=300, deadline=None, suppress_health_check=[HealthCheck.too_slow])
+@given(st.lists(st.builds(FakeIncoming, control_topic_st, control_payload_st, st.booleans()), max_size=10))
+def test_random_messages_only_enqueue_allowed_keys_with_valid_values(messages: list[FakeIncoming]) -> None:
+    """P10.1: the command port sees only `enqueue` of a key that passes `may_write`, with a valid value."""
+    _check_calls(asyncio.run(_drive_controls(messages)))
+
+
+def test_a_valid_command_is_enqueued_and_a_retained_one_is_not() -> None:
+    messages = [
+        FakeIncoming(topics.control_command(NODE, "power_mode"), b"Turbo"),
+        FakeIncoming(topics.control_command(NODE, "power"), b"ON", True),
+        FakeIncoming(topics.control_command(NODE, "climate/temperature"), b"30"),
+        FakeIncoming(topics.control_command(NODE, "forced_defrost"), b"ON"),
+    ]
+    commands = asyncio.run(_drive_controls(messages))
+    assert commands.calls == [("power_mode", 3), ("target_temp_heating", 30.0)]
+
+
+def test_the_port_is_never_given_a_key_off_the_allowlist() -> None:
+    commands = asyncio.run(
+        _drive_controls([FakeIncoming(topics.control_command(NODE, k), b"1") for k in ("slave_number", "defrost")])
+    )
+    assert commands.calls == []
 
 
 # --- P10.2: imports and use, by AST ------------------------------------------------------------

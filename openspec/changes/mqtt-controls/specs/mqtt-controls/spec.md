@@ -27,7 +27,7 @@ A command SHALL be queued only when its payload is valid for its entity.
 - **THEN** `True` or `False` SHALL be queued for `power`; any other payload (including `on`, empty, `1`) SHALL be rejected.
 
 #### Scenario: 2.2
-- **WHEN** a select payload is one of the entity's option slugs
+- **WHEN** a select payload is one of the entity's option labels (change friendly-labels)
 - **THEN** the matching raw value SHALL be queued; any other payload SHALL be rejected.
 
 #### Scenario: 2.3

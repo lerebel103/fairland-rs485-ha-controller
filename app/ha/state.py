@@ -8,15 +8,21 @@ from __future__ import annotations
 
 import json
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from typing import TYPE_CHECKING
 
 from app.ha import topics
-from app.ha.catalogue import build_catalogue, slug
+from app.ha.catalogue import NO_FAULT, build_catalogue, label, slug
 from app.ha.ports import PollSnapshot
 from app.modbus.model import BoardProfile, Codec, Fault
 
+if TYPE_CHECKING:
+    from app.ha.controls import ControlSpec
+
 PUMP_OFFLINE_AFTER = 3
+HVAC_MODES = {"auto": "auto", "heating": "heat", "cooling": "cool"}  # operating mode slug -> hvac mode
 
 
 @dataclass(frozen=True, slots=True)
@@ -32,7 +38,6 @@ class Diagnostics:
     total_read_failures: int
     total_decode_errors: int
     last_success: datetime | None
-    app_version: str
     board: str
 
 
@@ -76,9 +81,8 @@ def _diagnostic_messages(
         return Message(topics.diagnostic_state(node, name), payload, False)
 
     out = [
-        msg("app_version", diag.app_version),
         msg("board", diag.board),
-        msg("verification", profile.verification.value),
+        msg("verification", label(profile.verification.value)),
     ]
     if snap is not None:
         out += [
@@ -127,7 +131,7 @@ def _enum_payload(profile: BoardProfile, key: str, value: float | int | bool) ->
     if names is None or isinstance(value, bool) or not isinstance(value, int):
         return None
     name = names.get(value)
-    return slug(name) if name is not None else None
+    return label(name) if name is not None else None
 
 
 MAX_STATE_CHARS = 255  # Home Assistant rejects a state longer than this
@@ -158,7 +162,7 @@ def _fault_messages(node: str, snap: PollSnapshot) -> list[Message]:
         ]
     }
     return [
-        Message(topics.state_topic(node, "sensor", "fault"), faults[0].code if faults else "none", False),
+        Message(topics.state_topic(node, "sensor", "fault"), faults[0].code if faults else NO_FAULT, False),
         Message(topics.state_topic(node, "sensor", "fault_description"), _fault_text(faults), False),
         Message(topics.fault_attributes(node), json.dumps(attrs), False),
         Message(topics.state_topic(node, "binary_sensor", "fault_active"), "ON" if faults else "OFF", False),
@@ -173,7 +177,7 @@ def build_state_messages(
     if snap is None:
         return messages
     for spec in build_catalogue(profile):
-        if spec.category is not None or not profile.has(spec.key):
+        if not spec.pump or not profile.has(spec.key):  # pump readings, standard or diagnostic (P8.6)
             continue
         if spec.options is not None:
             if spec.key in _ENUM_KEYS and spec.key in snap.values:
@@ -204,3 +208,54 @@ def build_state_messages(
     if snap.faults_read:
         messages += _fault_messages(node, snap)
     return messages
+
+
+def _climate_messages(profile: BoardProfile, node: str, values: Mapping[str, float | int | bool]) -> list[Message]:
+    """Hvac mode, target and current temperature and preset of the climate entity (spec K5.1)."""
+
+    def msg(field: str, payload: str) -> Message:
+        return Message(topics.control_state(node, f"climate/{field}"), payload, False)
+
+    out: list[Message] = []
+    mode_raw = values.get("operating_mode")
+    power = values.get("power")
+    if power is not None:
+        name = profile.value_names.get("operating_mode", {}).get(mode_raw) if isinstance(mode_raw, int) else None
+        hvac = HVAC_MODES.get(slug(name) if name else "") if power else "off"
+        if hvac:
+            out.append(msg("mode", hvac))
+    setpoint = profile.setpoint_by_operating_mode.get(mode_raw) if isinstance(mode_raw, int) else None
+    if setpoint is not None and setpoint in values and (text := _number(values[setpoint], 1)):
+        out.append(msg("temperature", text))
+    if "power_mode" in values and (preset := _enum_payload(profile, "power_mode", values["power_mode"])):
+        out.append(msg("preset", preset))
+    if "inlet_temp" in values and (text := _number(values["inlet_temp"], 1)):
+        out.append(msg("current_temperature", text))
+    return out
+
+
+def control_state_messages(
+    profile: BoardProfile, node: str, values: Mapping[str, float | int | bool], specs: tuple[ControlSpec, ...]
+) -> list[Message]:
+    """State of the switch, select, number and climate controls, only for values present in `values` (spec K3).
+
+    The state is always what the pump reported on a poll, never what was commanded. Not retained.
+    """
+    out: list[Message] = []
+    for spec in specs:
+        if spec.component == "climate":
+            out += _climate_messages(profile, node, values)
+            continue
+        if spec.key not in values:
+            continue
+        value = values[spec.key]
+        payload: str | None
+        if spec.component == "switch":
+            payload = "ON" if value else "OFF"
+        elif spec.component == "select":
+            payload = _enum_payload(profile, spec.key, value)
+        else:
+            payload = _number(value, 1)
+        if payload:
+            out.append(Message(topics.control_state(node, spec.key), payload, False))
+    return out

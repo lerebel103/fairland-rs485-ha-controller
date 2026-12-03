@@ -23,3 +23,9 @@ class Keys:
     RECONNECT_FAILED = "settings_reconnect_failed"
     HOST_MISSING = "gateway_host_missing"
     INTERVAL_RANGE = "poll_interval_out_of_range"
+    # control handler
+    CONTROL_INVALID = "control_invalid"
+    CONTROL_UNKNOWN = "control_unknown"
+    CONTROL_STALE = "control_retained"
+    CONTROL_QUEUE_FULL = "control_queue_full"
+    CONTROL_WRITE_FAILED = "control_write_failed"

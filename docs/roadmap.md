@@ -12,7 +12,7 @@ Planned changes, in order. Each becomes an OpenSpec change (`openspec/changes/<n
 | 006 | `mqtt-discovery-sensors` | MQTT client, device and discovery payloads, read-only sensors, fault reporting, diagnostic entities, and the settings entities (gateway host and port, poll interval; default 5 s) | done (archived) |
 | 006a | `write-check` | A write-check program, built like the probe: write every value of each candidate register, read back twice, restore; the evidence for verifying a profile | done (run on the AXCR21V 2026-12-03) |
 | 006b | `verify-mwh366` | Mark `mwh366` verified and give it the `mwh298` write allowlist | done |
-| 007 | `mqtt-controls` | Power, operating mode, power mode and setpoint control from Home Assistant; climate entity | planned |
+| 007 | `mqtt-controls` | Power, operating mode, power mode and setpoint control from Home Assistant; climate entity | done |
 
 Spec 001 comes first because every later change depends on knowing the map is right for this pump.
 

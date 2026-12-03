@@ -46,6 +46,14 @@ def setting_command(node: str, key: str) -> str:
     return f"{PREFIX}/{node}/settings/{key}/set"
 
 
+def control_command(node: str, key: str) -> str:
+    return f"{PREFIX}/{node}/control/{key}/set"
+
+
+def control_state(node: str, key: str) -> str:
+    return f"{PREFIX}/{node}/control/{key}/state"
+
+
 def discovery_topic(component: str, node: str, key: str) -> str:
     return f"homeassistant/{component}/{node}_{key}/config"
 

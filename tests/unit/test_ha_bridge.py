@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime
 
 import aiomqtt
@@ -21,12 +22,19 @@ from app.ha.bridge import (
     backoff_delay,
     validate_broker,
 )
-from app.ha.discovery import build_discovery
+from app.ha.controls import ControlHandler
+from app.ha.discovery import (
+    build_discovery,
+    control_discovery_topics,
+    retired_discovery_topics,
+    superseded_discovery_topics,
+)
 from app.ha.ports import PollSnapshot
 from app.ha.settings import SettingsHandler
 from app.log_throttle import LogThrottle
 from app.modbus.boards.mwh366 import PROFILE
-from tests.unit.fakes import FakeGateway, FakeMqtt, FakeSettings
+from app.modbus.model import Verification
+from tests.unit.fakes import FakeCommands, FakeGateway, FakeMqtt, FakeSettings
 
 NODE = "pool_heat_pump"
 VERSION = "1.2.3"
@@ -51,20 +59,29 @@ def snap(inlet: float = 20.0, ok: int = 1, **extra: float | int) -> PollSnapshot
 
 
 class Env:
-    def __init__(self, handler_cls: type[SettingsHandler] = SettingsHandler, mqtt: FakeMqtt | None = None) -> None:
+    def __init__(
+        self,
+        handler_cls: type[SettingsHandler] = SettingsHandler,
+        mqtt: FakeMqtt | None = None,
+        profile=PROFILE,
+        with_controls: bool = False,
+    ) -> None:
+        self.commands = FakeCommands()
         self.mqtt = mqtt or FakeMqtt()
         self.settings = FakeSettings(gateway_host="gw.local")
         self.sleeps: list[float] = []
         self.throttle = LogThrottle(logging.getLogger("test.bridge"))
         self.handler = handler_cls(self.settings, FakeGateway(), NODE, throttle=self.throttle, sleep=self.sleep)
+        self.controls = ControlHandler(profile, NODE, self.commands, throttle=self.throttle) if with_controls else None
         self.bridge = HaBridge(
-            PROFILE,
+            profile,
             NODE,
             VERSION,
             BROKER,
             self.mqtt,
             self.handler,
             self.settings,
+            control_handler=self.controls,
             throttle=self.throttle,
             sleep=self.sleep,
             rng=lambda: 0.5,
@@ -102,7 +119,9 @@ async def env():
 
 
 def discovery_topics() -> list[str]:
-    return [t for t, _ in build_discovery(PROFILE, NODE, VERSION, 5, FakeSettings())]
+    # Discovery, then the empty payloads that remove sensors a control replaced (P8.7)
+    published = [t for t, _ in build_discovery(PROFILE, NODE, VERSION, 5, FakeSettings())]
+    return published + retired_discovery_topics(NODE) + superseded_discovery_topics(PROFILE, NODE)
 
 
 async def test_startup_order_and_online_last(env: Env) -> None:
@@ -126,7 +145,8 @@ async def test_startup_order_and_online_last(env: Env) -> None:
 async def test_discovery_payloads_are_valid_json(env: Env) -> None:
     env.start()
     await env.online()
-    payloads = [p for t, p, _, _ in env.mqtt.publishes if t in set(discovery_topics())]
+    published = {t for t, _ in build_discovery(PROFILE, NODE, VERSION, 5, FakeSettings())}
+    payloads = [p for t, p, _, _ in env.mqtt.publishes if t in published]
     assert payloads and all(isinstance(json.loads(p), dict) for p in payloads)
 
 
@@ -337,7 +357,9 @@ async def test_shutdown_publishes_offline_and_clears_no_discovery(env: Env) -> N
     await env.bridge.shutdown()
     await asyncio.wait_for(env.task, 1)
     assert env.mqtt.events[before:] == [("publish", AVAIL, "offline", 1, True)]
-    assert not [p for p in env.mqtt.publishes if p[1] in ("", b"")]
+    cleared = {p[0] for p in env.mqtt.publishes if p[1] in ("", b"")}
+    # only the replaced and retired entities, at startup
+    assert cleared == set(superseded_discovery_topics(PROFILE, NODE)) | set(retired_discovery_topics(NODE))
     assert env.mqtt.disconnects == 1
     assert env.mqtt.connects == 1
 
@@ -571,3 +593,252 @@ async def test_failed_passes_during_a_broker_outage_are_all_counted() -> None:
     await e.until(lambda: e.mqtt.published(PUMP_AVAIL)[-1][0] == "offline")
     assert e.mqtt.published(failed)[-1][0] == "3"
     await e.stop()
+
+
+CONTROL_KEYS = (
+    "power",
+    "operating_mode",
+    "power_mode",
+    "target_temp_auto",
+    "target_temp_heating",
+    "target_temp_cooling",
+)
+CLIMATE_TOPICS = [topics.control_command(NODE, f"climate/{f}") for f in ("mode", "temperature", "preset")]
+CONTROL_TOPICS = [topics.control_command(NODE, k) for k in CONTROL_KEYS] + CLIMATE_TOPICS
+STATE = {"power": True, "operating_mode": 1, "power_mode": 0, "target_temp_heating": 28.0}
+
+
+async def test_controls_are_subscribed_and_a_command_reaches_the_port() -> None:
+    env = Env(with_controls=True)
+    env.start()
+    await env.online()
+    assert {e[1] for e in env.mqtt.events if e[0] == "subscribe"} == {
+        *COMMANDS,
+        *CONTROL_TOPICS,
+        topics.HA_STATUS_TOPIC,
+    }
+    env.bridge.offer(snap(**STATE))
+    await env.until(lambda: env.mqtt.published(topics.control_state(NODE, "power")))
+    assert env.mqtt.published(topics.control_state(NODE, "power")) == [("ON", 0, False)]
+    env.mqtt.inject(topics.control_command(NODE, "power_mode"), "Turbo")
+    await env.until(lambda: env.commands.calls)
+    assert env.commands.calls == [("power_mode", 3)]
+    assert env.mqtt.published(topics.control_state(NODE, "power_mode")) == [
+        ("Smart", 0, False)
+    ]  # no state for the command
+    await env.stop()
+
+
+async def test_a_rejected_command_republishes_the_current_state_and_a_retained_one_is_ignored() -> None:
+    env = Env(with_controls=True)
+    env.start()
+    await env.online()
+    env.bridge.offer(snap(**STATE))
+    await env.until(lambda: env.mqtt.published(topics.control_state(NODE, "power")))
+    env.mqtt.inject(topics.control_command(NODE, "power"), "off")
+    env.mqtt.inject(topics.control_command(NODE, "power"), "OFF", retain=True)
+    await env.until(lambda: len(env.mqtt.published(topics.control_state(NODE, "power"))) >= 3)
+    assert env.commands.calls == []
+    assert all(p == "ON" for p, _, _ in env.mqtt.published(topics.control_state(NODE, "power")))
+    await env.stop()
+
+
+async def test_without_a_control_handler_no_control_topic_is_subscribed_and_commands_are_ignored() -> None:
+    env = Env()
+    env.start()
+    await env.online()
+    assert {e[1] for e in env.mqtt.events if e[0] == "subscribe"} == {*COMMANDS, topics.HA_STATUS_TOPIC}
+    env.mqtt.inject(topics.control_command(NODE, "power"), "OFF")
+    await asyncio.sleep(0)
+    assert env.commands.calls == []
+    await env.stop()
+
+
+async def test_unverified_profile_clears_control_discovery_and_subscribes_nothing() -> None:
+    unverified = replace(PROFILE, verification=Verification.UNVERIFIED)
+    env = Env(profile=unverified, with_controls=True)
+    env.start()
+    await env.online()
+    cleared = control_discovery_topics(unverified, NODE)
+    assert len(cleared) == 7
+    for topic in cleared:
+        assert env.mqtt.published(topic) == [("", 1, True)]
+    assert {e[1] for e in env.mqtt.events if e[0] == "subscribe"} == {*COMMANDS, topics.HA_STATUS_TOPIC}
+    await env.stop()
+
+
+async def test_a_writable_profile_discovers_controls_and_clears_only_replaced_sensors(env: Env) -> None:
+    """K1.2, P8.7"""
+    env.start()
+    await env.online()
+    published = [t for t, p, _, _ in env.mqtt.publishes if p == ""]
+    assert sorted(published) == sorted(superseded_discovery_topics(PROFILE, NODE) + retired_discovery_topics(NODE))
+    assert len(published) == 7
+    assert env.mqtt.published(f"homeassistant/switch/{NODE}_control_power/config")
+
+
+async def test_birth_message_republishes_control_discovery_and_state() -> None:
+    env = Env(with_controls=True)
+    env.start()
+    await env.online()
+    env.bridge.offer(snap(**STATE))
+    await env.until(lambda: env.mqtt.published(topics.control_state(NODE, "power")))
+    topic = f"homeassistant/switch/{NODE}_control_power/config"
+    before = len(env.mqtt.published(topic))
+    env.mqtt.inject(topics.HA_STATUS_TOPIC, "online")
+    await env.until(lambda: len(env.mqtt.published(topic)) > before)
+    await env.until(lambda: len(env.mqtt.published(topics.control_state(NODE, "power"))) >= 2)
+    await env.stop()
+
+
+async def test_climate_is_discovered_published_and_commanded() -> None:
+    env = Env(with_controls=True)
+    env.start()
+    await env.online()
+    env.bridge.offer(snap(**STATE))
+    mode = topics.control_state(NODE, "climate/mode")
+    await env.until(lambda: env.mqtt.published(mode))
+    assert env.mqtt.published(mode) == [("heat", 0, False)]
+    assert env.mqtt.published(topics.control_state(NODE, "climate/preset")) == [("Smart", 0, False)]
+    assert env.mqtt.published(f"homeassistant/climate/{NODE}_climate/config")
+    env.mqtt.inject(topics.control_command(NODE, "climate/mode"), "cool")
+    env.mqtt.inject(topics.control_command(NODE, "climate/temperature"), "30")
+    await env.until(lambda: len(env.commands.calls) >= 2)
+    assert env.commands.calls == [("operating_mode", 2), ("target_temp_heating", 30.0)]
+    await env.stop()
+
+
+# ---- responsive-controls: read-back published straight away (K8) ---------------------------------
+
+
+def _diag_payloads(env: Env) -> dict[str, list[str]]:
+    names = ("failed_passes", "read_failures", "decode_errors", "poll_duration", "last_poll", "gateway_link")
+    return {n: [p for p, _, _ in env.mqtt.published(topics.diagnostic_state(NODE, n))] for n in names}
+
+
+async def test_a_read_back_publishes_the_control_state_without_a_poll() -> None:
+    """K8.1, K8.3"""
+    env = Env(with_controls=True)
+    env.start()
+    await env.online()
+    env.bridge.offer(snap(**STATE))
+    pm = topics.control_state(NODE, "power_mode")
+    await env.until(lambda: env.mqtt.published(pm))
+    diag_before = _diag_payloads(env)
+    avail_before = len(env.mqtt.published(PUMP_AVAIL))
+    env.bridge.offer_values({"power_mode": 1})
+    await env.until(lambda: len(env.mqtt.published(pm)) == 2)
+    assert env.mqtt.published(pm)[-1] == ("Silence", 0, False)
+    assert env.mqtt.published(topics.control_state(NODE, "climate/preset"))[-1] == ("Silence", 0, False)
+    diag_after = _diag_payloads(env)
+    assert {n: v[-1] for n, v in diag_after.items() if v} == {n: v[-1] for n, v in diag_before.items() if v}
+    assert len(env.mqtt.published(PUMP_AVAIL)) == avail_before
+    await env.stop()
+
+
+async def test_a_read_back_before_any_pass_is_ignored() -> None:
+    """K8.4"""
+    env = Env(with_controls=True)
+    env.start()
+    await env.online()
+    env.bridge.offer_values({"power_mode": 1})
+    await asyncio.sleep(0.01)
+    assert env.mqtt.published(topics.control_state(NODE, "power_mode")) == []
+    await env.stop()
+
+
+async def test_the_next_setpoint_is_routed_by_the_read_back_mode() -> None:
+    """K8.1: a temperature right after a mode change goes to the new mode's setpoint."""
+    env = Env(with_controls=True)
+    env.start()
+    await env.online()
+    env.bridge.offer(snap(**STATE))  # heating
+    await env.until(lambda: env.mqtt.published(topics.control_state(NODE, "climate/mode")))
+    env.bridge.offer_values({"operating_mode": 2})  # cooling confirmed
+    await env.until(lambda: env.mqtt.published(topics.control_state(NODE, "climate/mode"))[-1][0] == "cool")
+    env.mqtt.inject(topics.control_command(NODE, "climate/temperature"), "25")
+    await env.until(lambda: env.commands.calls)
+    assert env.commands.calls == [("target_temp_cooling", 25.0)]
+    await env.stop()
+
+
+async def test_a_later_pass_replaces_the_merged_values() -> None:
+    env = Env(with_controls=True)
+    env.start()
+    await env.online()
+    env.bridge.offer(snap(**STATE))
+    pm = topics.control_state(NODE, "power_mode")
+    await env.until(lambda: env.mqtt.published(pm))
+    env.bridge.offer_values({"power_mode": 1})
+    await env.until(lambda: len(env.mqtt.published(pm)) == 2)
+    env.bridge.offer(snap(**{**STATE, "power_mode": 0}))
+    await env.until(lambda: len(env.mqtt.published(pm)) == 3)
+    assert env.mqtt.published(pm)[-1] == ("Smart", 0, False)
+    await env.stop()
+
+
+async def test_a_read_back_does_not_change_whether_commands_are_accepted() -> None:
+    """K8.3: offer_values keeps the handler's online flag as the last pass left it."""
+    env = Env(with_controls=True)
+    env.start()
+    await env.online()
+    for _ in range(3):
+        env.bridge.offer(snap(ok=0, **STATE))  # three failed passes: pump offline
+    await env.until(lambda: env.mqtt.published(PUMP_AVAIL) and env.mqtt.published(PUMP_AVAIL)[-1][0] == "offline")
+    env.bridge.offer_values({"power_mode": 1})
+    env.mqtt.inject(topics.control_command(NODE, "power_mode"), "Smart")
+    await env.until(lambda: len(env.mqtt.published(topics.control_state(NODE, "power_mode"))) >= 1)
+    await asyncio.sleep(0.01)
+    assert env.commands.calls == []  # still offline: rejected (K3.4)
+    await env.stop()
+
+
+async def test_an_unverified_profile_clears_no_sensor() -> None:
+    """P8.7: without controls the sensors stay."""
+    unverified = replace(PROFILE, verification=Verification.UNVERIFIED)
+    env = Env(profile=unverified, with_controls=True)
+    env.start()
+    await env.online()
+    cleared = {t for t, p, _, _ in env.mqtt.publishes if p == ""}
+    assert cleared == set(control_discovery_topics(unverified, NODE)) | set(retired_discovery_topics(NODE))
+    assert env.mqtt.published(f"homeassistant/sensor/{NODE}_power_mode/config")[0][0] != ""
+    await env.stop()
+
+
+async def test_diagnostic_pump_readings_are_still_published(env: Env) -> None:
+    """P8.6: moving a reading to diagnostics changes its category, not whether it is published."""
+    env.start()
+    await env.online()
+    env.bridge.offer(snap(exhaust_temp=55.0, pfc_voltage=315))
+    exhaust = topics.state_topic(NODE, "sensor", "exhaust_temp")
+    await env.until(lambda: env.mqtt.published(exhaust))
+    assert env.mqtt.published(exhaust) == [("55.0", 0, False)]
+    assert env.mqtt.published(topics.state_topic(NODE, "sensor", "pfc_voltage")) == [("315", 0, False)]
+
+
+async def test_a_paused_replay_does_not_overwrite_a_newer_snapshot(env: Env) -> None:
+    """A cached replay held up mid-publish cannot send its old state after a newer snapshot."""
+    sent: list[tuple[str, str]] = []
+    gate = asyncio.Event()
+    started = asyncio.Event()
+    armed = False
+
+    class GatedSession:
+        async def publish(self, topic, payload, qos=0, retain=False) -> None:
+            if topic == INLET and armed and not started.is_set():
+                started.set()
+                await gate.wait()
+            if topic == INLET:
+                sent.append((topic, payload))
+
+    session = GatedSession()
+    await env.bridge._process(session, snap(20.0))
+    sent.clear()
+    armed = True
+    replay = asyncio.create_task(env.bridge._publish_cached(session))
+    await started.wait()
+    newer = asyncio.create_task(env.bridge._process(session, snap(25.0)))
+    await asyncio.sleep(0)
+    gate.set()
+    await asyncio.gather(replay, newer)
+    assert sent[-1][1] == "25.0"

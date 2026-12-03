@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import replace
 
 import pytest
 
 from app.ha import topics
 from app.ha.catalogue import build_catalogue
-from app.ha.discovery import build_discovery
+from app.ha.controls import build_controls
+from app.ha.discovery import build_discovery, control_discovery_topics, superseded_discovery_topics
 from app.modbus.boards import PROFILES
 from app.modbus.boards.mwh366 import PROFILE as MWH366
+from app.modbus.model import Verification
 from tests.unit.fakes import FakeSettings
 
 NODE = "pool_heat_pump"
@@ -38,7 +41,8 @@ def entries():
 
 def test_one_payload_per_entity_on_discovery_topic(entries):
     specs = list(build_catalogue(MWH366))
-    assert set(entries) == {s.key for s in specs}
+    controls = {c.key if c.component == "climate" else f"control_{c.key}" for c in build_controls(MWH366)}
+    assert set(entries) == {s.key for s in specs} | controls
     for spec in specs:
         topic, _ = entries[spec.key]
         assert topic == topics.discovery_topic(spec.component, NODE, spec.key)
@@ -53,12 +57,12 @@ def test_common_fields_and_no_object_id(profile):
         assert "object_id" not in p
         assert p["unique_id"].startswith(f"fairland_{NODE}_")
         component, _, entity = p["default_entity_id"].partition(".")
-        assert component in ("sensor", "binary_sensor", "text", "number")
+        assert component in ("sensor", "binary_sensor", "text", "number", "switch", "select", "climate")
         assert entity == p["unique_id"].removeprefix("fairland_")
         assert p["origin"]["name"]
         assert p["origin"]["sw_version"] == VERSION
         assert p["name"]
-        assert p["state_topic"]
+        assert p["state_topic"] if component != "climate" else p["mode_state_topic"]
         devices.append(p["device"])
         json.dumps(p)  # serialisable
     assert all(d == devices[0] for d in devices)
@@ -108,8 +112,8 @@ def test_pump_entities_list_both_topics_with_mode_all(entries):
 
 
 def test_diagnostics_list_only_app_topic(entries):
-    diag = [s for s in build_catalogue(MWH366) if s.category == "diagnostic"]
-    assert len(diag) == 9
+    diag = [s for s in build_catalogue(MWH366) if s.category == "diagnostic" and not s.pump]
+    assert len(diag) == 8
     for spec in diag:
         p = entries[spec.key][1]
         assert p["availability"] == [{"topic": topics.app_availability(NODE)}]
@@ -151,20 +155,22 @@ def test_compressor_power_estimate(entries):
 
 
 def test_absent_optional_fields_are_omitted(entries):
-    p = entries["compressor_demand"][1]
+    p = entries["defrosting"][1]
     assert p["expire_after"] == 10 * INTERVAL  # a stale on/off state must not look current
     for k in ("device_class", "unit_of_measurement", "state_class", "options", "entity_category"):
         assert k not in p
 
 
-def test_enum_sensors_carry_options(entries):
-    spec = {s.key: s for s in build_catalogue(MWH366)}
+def test_enum_sensors_carry_options():
+    unverified = replace(MWH366, verification=Verification.UNVERIFIED)  # keeps the mode sensors
+    entries = by_key(unverified)
+    spec = {s.key: s for s in build_catalogue(unverified)}
     for key in ("operating_mode", "power_mode", "fault", "diag_verification"):
         p = entries[key][1]
         assert p["device_class"] == "enum"
         assert p["options"] == list(spec[key].options)
-    assert entries["fault"][1]["options"][0] == "none"
-    assert entries["diag_verification"][1]["options"] == ["verified", "unverified"]
+    assert entries["fault"][1]["options"][0] == "No fault"
+    assert entries["diag_verification"][1]["options"] == ["Verified", "Unverified"]
 
 
 def test_fault_sensor_has_attributes_topic(entries):
@@ -174,7 +180,8 @@ def test_fault_sensor_has_attributes_topic(entries):
     assert others == []
 
 
-def test_binary_sensors(entries):
+def test_binary_sensors():
+    entries = by_key(replace(MWH366, verification=Verification.UNVERIFIED))  # keeps the power sensor
     for key in ("power", "running", "defrosting", "compressor_demand", "fault_active", "diag_gateway_link"):
         topic, p = entries[key]
         assert topic.startswith("homeassistant/binary_sensor/")
@@ -200,8 +207,7 @@ def test_diagnostic_schemas(entries):
     assert entries["diag_failed_passes"][1]["state_class"] == "measurement"
     assert entries["diag_read_failures"][1]["state_class"] == "total_increasing"
     assert entries["diag_decode_errors"][1]["state_class"] == "total_increasing"
-    for key in ("diag_app_version", "diag_board"):
-        assert "device_class" not in entries[key][1]
+    assert "device_class" not in entries["diag_board"][1]
 
 
 def test_disabled_entities_flagged(entries):
@@ -261,3 +267,169 @@ def test_no_payload_exposes_broker_credentials():
         text = json.dumps(build(profile)).lower()
         for word in ("broker", "username", "password"):
             assert word not in text, word
+
+
+CONTROLS = ("power", "operating_mode", "power_mode", "target_temp_auto", "target_temp_heating", "target_temp_cooling")
+
+
+def test_control_entities_use_control_topics_and_both_availability_topics(entries):
+    for key in CONTROLS:
+        topic, p = entries[f"control_{key}"]
+        component = p["default_entity_id"].partition(".")[0]
+        assert topic == topics.discovery_topic(component, NODE, f"control_{key}")
+        assert p["command_topic"] == topics.control_command(NODE, key)
+        assert p["state_topic"] == topics.control_state(NODE, key)
+        assert p["availability"] == [
+            {"topic": topics.app_availability(NODE)},
+            {"topic": topics.pump_availability(NODE)},
+        ]
+        assert p["availability_mode"] == "all"
+        assert "retain" not in p
+        assert "expire_after" not in p
+
+
+def test_control_components_and_constraints(entries):
+    assert entries["control_power"][1]["default_entity_id"].startswith("switch.")
+    assert (entries["control_power"][1]["payload_on"], entries["control_power"][1]["payload_off"]) == ("ON", "OFF")
+    assert entries["control_power_mode"][1]["options"] == ["Smart", "Silence", "Super silence", "Turbo"]
+    assert entries["control_operating_mode"][1]["options"] == ["Auto", "Heating", "Cooling"]
+    heating = entries["control_target_temp_heating"][1]
+    assert heating["default_entity_id"].startswith("number.")
+    assert (heating["mode"], heating["min"], heating["max"], heating["step"]) == ("box", 18.0, 40.0, 1.0)
+    assert heating["unit_of_measurement"] == "°C"
+
+
+def test_no_control_is_discovered_for_an_unverified_profile():
+    result = build(replace(MWH366, verification=Verification.UNVERIFIED))
+    assert not [
+        p
+        for _, p in result
+        if "command_topic" in p and p["command_topic"].startswith("fairland/pool_heat_pump/control/")
+    ]
+    assert not [t for t, _ in result if "_control_" in t]
+
+
+def test_control_discovery_topics_cover_every_possible_control():
+    found = set(control_discovery_topics(MWH366, NODE))
+    discovered = {t for t, _ in build() if "_control_" in t}
+    assert discovered <= found
+    assert f"homeassistant/climate/{NODE}_climate/config" in found
+    assert len(found) == 7
+
+
+def test_climate_discovery_maps_the_registers():
+    topic, p = by_key()["climate"]
+    assert topic == f"homeassistant/climate/{NODE}_climate/config"
+    base = f"fairland/{NODE}/control/climate"
+    assert p["modes"] == ["off", "auto", "heat", "cool"]
+    assert p["preset_modes"] == ["Smart", "Silence", "Super silence", "Turbo"]
+    assert p["mode_command_topic"] == f"{base}/mode/set" and p["mode_state_topic"] == f"{base}/mode/state"
+    assert p["temperature_command_topic"] == f"{base}/temperature/set"
+    assert p["temperature_state_topic"] == f"{base}/temperature/state"
+    assert p["preset_mode_command_topic"] == f"{base}/preset/set"
+    assert p["preset_mode_state_topic"] == f"{base}/preset/state"
+    assert p["current_temperature_topic"] == f"{base}/current_temperature/state"
+    assert (p["min_temp"], p["max_temp"], p["temp_step"], p["temperature_unit"]) == (12.0, 40.0, 1.0, "C")
+    assert p["availability_mode"] == "all" and len(p["availability"]) == 2
+    assert "retain" not in p
+    assert "command_topic" not in p and "state_topic" not in p
+
+
+def test_climate_without_an_inlet_temperature_register_has_no_current_temperature():
+    registers = tuple(r for r in MWH366.registers if r.key != "inlet_temp")
+    p = by_key(replace(MWH366, registers=registers))["climate"][1]
+    assert "current_temperature_topic" not in p
+
+
+def test_no_climate_for_an_unverified_profile():
+    assert "climate" not in by_key(replace(MWH366, verification=Verification.UNVERIFIED))
+
+
+# ---- entity-categories (P8.6, P8.7) ---------------------------------------------------------
+
+DUPLICATE_TOPICS = [
+    f"homeassistant/binary_sensor/{NODE}_power/config",
+    *(
+        f"homeassistant/sensor/{NODE}_{k}/config"
+        for k in ("operating_mode", "power_mode", "target_temp_auto", "target_temp_heating", "target_temp_cooling")
+    ),
+]
+
+
+def test_superseded_sensor_topics_on_a_writable_profile():
+    """P8.7: the discovery topics a control replaces, to be cleared."""
+    assert sorted(superseded_discovery_topics(MWH366, NODE)) == sorted(DUPLICATE_TOPICS)
+    published = {t for t, _ in build(MWH366)}
+    assert not published & set(DUPLICATE_TOPICS)
+
+
+def test_no_superseded_topics_without_controls():
+    unverified = replace(MWH366, verification=Verification.UNVERIFIED)
+    assert superseded_discovery_topics(unverified, NODE) == []
+    assert set(DUPLICATE_TOPICS) <= {t for t, _ in build(unverified)}
+
+
+def test_diagnostic_pump_sensors_keep_pump_availability(entries):
+    p = entries["exhaust_temp"][1]
+    assert p["entity_category"] == "diagnostic"
+    assert {"topic": topics.pump_availability(NODE)} in p["availability"]
+    assert p["state_topic"] == topics.state_topic(NODE, "sensor", "exhaust_temp")  # where state.py publishes it
+
+
+# ---- friendly-labels (P6.2, P6.8, P6.9) -------------------------------------------------------
+
+FAULT_CODE = re.compile(r"[EPF][0-9A-Za-z]")
+
+
+@pytest.mark.parametrize(
+    "profile",
+    [MWH366, replace(MWH366, verification=Verification.UNVERIFIED), PROFILES["mwh298"]],
+    ids=["mwh366", "mwh366-unverified", "mwh298"],
+)
+def test_every_shown_string_reads_as_text(profile):
+    for topic, p in build(profile):
+        name = p.get("name") or ""
+        assert "_" not in name, (topic, name)
+        assert not re.search(r"\(AIN\d+\)|\bDIN\d|\bOUT\d", name), (topic, name)
+        for option in [*p.get("options", []), *p.get("preset_modes", [])]:
+            if FAULT_CODE.fullmatch(option):
+                continue  # fault codes stay as the pump's display writes them
+            assert "_" not in option and option[:1].isupper(), (topic, option)
+        if "modes" in p:
+            assert p["modes"] == ["off", "auto", "heat", "cool"]  # Home Assistant translates these
+
+
+def test_names_lose_their_board_codes():
+    unverified = replace(MWH366, verification=Verification.UNVERIFIED)
+    names = {s.key: s.name for s in build_catalogue(unverified)}
+    assert names["inlet_temp"] == "Water inlet temperature"
+    assert names["evaporator_coil_temp"] == "Outer coil temperature, evaporator"
+    assert names["din1"] == "Digital input 1"
+    assert names["out9"] == "Output 9"
+
+
+# ---- device identity (P9.1, P9.4, P9.5) -------------------------------------------------------
+
+
+def test_the_app_version_is_not_a_sensor_but_the_device_software_version(entries):
+    """P9.1, P9.4: the version shows on the device page, not as a diagnostic entity."""
+    assert "diag_app_version" not in entries
+    p = entries["inlet_temp"][1]
+    assert p["device"]["sw_version"] == VERSION
+    assert p["origin"]["sw_version"] == VERSION
+
+
+def test_the_device_and_origin_name_the_software_owner(entries):
+    """P9.4: LeRebel103 makes this software; the board model comes from the profile."""
+    p = entries["inlet_temp"][1]
+    assert p["device"]["manufacturer"] == "LeRebel103"
+    assert p["device"]["model"] == MWH366.name
+    assert p["origin"]["support_url"] == "https://github.com/lerebel103/fairland-rs485-ha-controller"
+
+
+def test_retired_entities_are_cleared():
+    """P9.5: the app version sensor an earlier version published."""
+    from app.ha.discovery import retired_discovery_topics
+
+    assert retired_discovery_topics(NODE) == [f"homeassistant/sensor/{NODE}_diag_app_version/config"]
+    assert not set(retired_discovery_topics(NODE)) & {t for t, _ in build(MWH366)}

@@ -6,16 +6,19 @@ import contextlib
 import logging
 import signal
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 from app.config import Config, ConfigError, ConfigUpdater, ModbusConfig, Persistence, load_config, merge_config_update
-from app.control.poll_loop import PollLoop
+from app.control.poll_loop import PollLoop, QueueFullError
 from app.ha import ports as ha_ports
 from app.ha.bridge import BrokerConfigError, HaBridge, aiomqtt_connector, validate_broker
+from app.ha.controls import ControlHandler
+from app.ha.keys import Keys
 from app.ha.settings import DEFAULT_PORT, SettingsHandler
+from app.log_throttle import LogThrottle
 from app.modbus import codec
 from app.modbus.boards import get_profile
 from app.modbus.client import ModbusClient
@@ -121,6 +124,19 @@ class ConfigSettings:
         self._persistence.queue_save(new)
 
 
+class PollLoopCommands:
+    """`CommandPort` over the poll loop's queue. The only way a Home Assistant command reaches the pump."""
+
+    def __init__(self, poll_loop: PollLoop) -> None:
+        self._poll_loop = poll_loop
+
+    def enqueue_all(self, commands: Sequence[tuple[str, bool | int | float]]) -> None:
+        try:
+            self._poll_loop.enqueue_commands(commands)
+        except QueueFullError as exc:
+            raise ha_ports.CommandRejectedError(str(exc)) from exc
+
+
 def _decoded_values(profile: BoardProfile, raw: Mapping[str, int | bool]) -> dict[str, float | int | bool]:
     values: dict[str, float | int | bool] = {}
     for key, value in raw.items():
@@ -178,10 +194,23 @@ def failed_pass(profile: BoardProfile, duration_s: float) -> ha_ports.PollSnapsh
     )
 
 
-def feed_bridge(bridge: Any, profile: BoardProfile, timed: TimedClient):
-    """The poll loop subscriber that hands each new pass to the bridge."""
+def feed_bridge(bridge: Any, profile: BoardProfile, timed: TimedClient, throttle: LogThrottle | None = None):
+    """The poll loop subscriber that hands each new pass to the bridge and reports failed writes (spec K7)."""
+    write_log = throttle or LogThrottle(logger)
 
     def on_state_changed(old: AppState, new: AppState) -> None:
+        write = new.last_write
+        if write is not None and write is not old.last_write and write.result in ("mismatch", "failed"):
+            # Key and result only, never the value; the state stays at what the next poll reads.
+            write_log.warning(Keys.CONTROL_WRITE_FAILED, "write to %s ended %s", write.key, write.result)
+        if (
+            write is not None
+            and write is not old.last_write
+            and write.result in ("confirmed", "mismatch")
+            and write.read_back is not None
+        ):
+            # What the pump reports now, published without waiting for the next poll (spec K8).
+            bridge.offer_values(_decoded_values(profile, {write.key: write.read_back}))
         if new.poll_snapshot is not None and new.poll_snapshot is not old.poll_snapshot:
             bridge.offer(adapt_snapshot(profile, new.poll_snapshot, timed.last_poll_duration_s))
         elif new.poll_error_count > old.poll_error_count:
@@ -225,7 +254,7 @@ async def main_async(config_path: str) -> int:
         logger.error(f"Error: Invalid config - {e}")
         return 1
 
-    logger.info(f"Fairland RS485 HA controller {__version__} (config: {config_path})")
+    logger.info(f"Fairland RS485 HA controller version {__version__} (config: {config_path})")
 
     # Load board profile
     board_profile = get_profile(config.board_profile_key)
@@ -283,6 +312,7 @@ async def main_async(config_path: str) -> int:
         aiomqtt_connector,
         settings_handler,
         settings,
+        control_handler=ControlHandler(board_profile, config.device_id, PollLoopCommands(poll_loop)),
     )
     poll_loop.on_state_changed(feed_bridge(bridge, board_profile, timed))
 

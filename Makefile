@@ -81,7 +81,7 @@ up start:
 		echo "Error: config.yaml not found. Copy config.yaml.example to config.yaml and edit it."; \
 		exit 1; \
 	fi
-	docker compose up -d
+	VERSION=$(VERSION) docker compose up -d --build
 
 .PHONY: down stop
 down stop:

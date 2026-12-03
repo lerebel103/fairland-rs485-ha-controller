@@ -5,8 +5,9 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import time
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 
@@ -21,6 +22,11 @@ logger = logging.getLogger(__name__)
 # Constant keys for the recurring failure paths (spec L3, L4, L5)
 POLL_BLOCKS_FAILED = "poll_blocks_failed"
 POLL_RAISED = "poll_raised"
+WRITE_RAISED = "write_raised"
+WRITE_FAILED = "write_failed"
+
+
+_TIMEOUT, _COMMANDS, _RESCHEDULE = "timeout", "commands", "reschedule"  # why an idle wait ended
 
 
 class QueueFullError(Exception):
@@ -34,7 +40,7 @@ class Command:
     """A command to be applied to the pump."""
 
     key: str
-    value: int | bool
+    value: int | float | bool
 
 
 class PollLoop:
@@ -55,6 +61,7 @@ class PollLoop:
         sleep_fn: Callable[[float], Awaitable[None]] | None = None,
         stop_timeout_s: float = 5.0,
         throttle: LogThrottle | None = None,
+        monotonic: Callable[[], float] = time.monotonic,
     ):
         """
         Initialize the poll loop.
@@ -78,6 +85,10 @@ class PollLoop:
         self._stop_timeout_s = stop_timeout_s
         self._shutdown = False
         self._wake = asyncio.Event()  # set by stop() to end the idle wait between polls
+        self._commands_ready = asyncio.Event()  # set by enqueue: ends the wait once a poll has completed (L1.5)
+        self._monotonic = monotonic
+        self._interval_changed = asyncio.Event()  # set by a config update: re-plan the current wait (L5.3)
+        self._cycle_start = 0.0  # monotonic time the current cycle is measured from
         self._run_task: asyncio.Task[None] | None = None
         self._subscribers: list[Callable[[AppState, AppState], None]] = []
 
@@ -91,27 +102,48 @@ class PollLoop:
         Start the polling cycle.
 
         Runs until stop() is called. Each cycle:
-        1. Sleep for poll_interval_s
+        1. Wait until the next poll is due (one interval after the previous poll started); queued
+           commands are written during the wait, once a first poll has completed
         2. Check shutdown flag
         3. Call client.poll()
-        4. Update state.poll_snapshot
-        5. Apply any queued commands
-        6. Notify subscribers
+        4. Update state.poll_snapshot and notify subscribers
+        5. Apply the commands queued during the poll (each write notifies subscribers itself)
         """
         self._shutdown = False  # Reset shutdown flag to allow restart
         self._wake.clear()
         self._run_task = asyncio.current_task()
         try:
+            # Start-to-start schedule (L5): each poll is due one interval after the previous poll
+            # started, so the time a poll takes on the bus does not stretch the cycle. An overrun
+            # starts the next poll at once; missed slots are not caught up.
+            self._cycle_start = self._monotonic()
+            next_start = self._cycle_start + self._poll_interval_s
             while not self._shutdown:
-                await self._idle_wait()
+                # Wait for the next poll; queued commands are written in between, without a poll (L1.5).
+                while (remaining := next_start - self._monotonic()) > 0:
+                    woken = await self._idle_wait(remaining)
+                    if woken == _COMMANDS:
+                        await self._apply_commands(between_polls=True)
+                    elif woken != _RESCHEDULE:
+                        break
+                    if self._shutdown:
+                        break
+                    # Re-plan from the last start after every wake, so an interval changed while a
+                    # command was being written is not lost (L5.3).
+                    next_start = self._cycle_start + self._poll_interval_s
 
                 # Recheck shutdown after sleep (P10.1)
+                if self._shutdown:
+                    break
+                await asyncio.sleep(0)  # an overrun goes straight to the next poll: still let others run
                 if self._shutdown:
                     break
 
                 # Poll the pump. stop() does not cancel this: an active poll or write runs to the end
                 # (bounded by stop_timeout_s) so that a write accepted by the pump keeps its read-back.
                 old_state = self._state
+                self._cycle_start = self._monotonic()
+                next_start = self._cycle_start + self._poll_interval_s
                 try:
                     snapshot = await self._client.poll()
                 except Exception as e:
@@ -120,6 +152,8 @@ class PollLoop:
                     )
                     self._state = replace(self._state, poll_error_count=self._state.poll_error_count + 1)
                     self._notify_subscribers(old_state, self._state)
+                    # A change of interval during the failed poll counts from its start (L5.1)
+                    next_start = self._cycle_start + self._poll_interval_s
                     continue
 
                 self._throttle.clear(POLL_RAISED)
@@ -128,12 +162,14 @@ class PollLoop:
                 # config update received during the poll is kept
                 self._state = self._update_state_from_poll(self._state, snapshot)
 
-                # Apply any queued commands
+                # Notify subscribers of the poll once, before its queued writes, so a write's read-back
+                # is not replaced by the older snapshot (K8)
+                self._notify_subscribers(old_state, self._state)
                 if self._command_queue:
                     await self._apply_commands()
 
-                # Notify subscribers of state change
-                self._notify_subscribers(old_state, self._state)
+                # A change of interval during the poll counts from this poll's start (L5.1)
+                next_start = self._cycle_start + self._poll_interval_s
 
         except asyncio.CancelledError:
             logger.debug("Poll loop cancelled")
@@ -165,24 +201,46 @@ class PollLoop:
                 await task
             self._client.close()
 
-    async def _idle_wait(self) -> None:
-        """Wait one poll interval, or less if stop() wakes the loop."""
+    def _commands_may_wake(self) -> bool:
+        # Before the first poll there is no state to route commands from: they wait for it (L1.6).
+        return self._state.poll_snapshot is not None
+
+    async def _idle_wait(self, duration: float) -> str:
+        """Wait `duration`. Returns why it ended: the time ran out or stop() (`_TIMEOUT`), queued
+        commands (`_COMMANDS`), or a changed poll interval (`_RESCHEDULE`)."""
         if self._wake.is_set():
-            return
-        sleep = asyncio.ensure_future(self._sleep_fn(self._poll_interval_s))
+            return _TIMEOUT
+        self._commands_ready.clear()
+        self._interval_changed.clear()
+        if self._command_queue and self._commands_may_wake():
+            return _COMMANDS
+        sleep = asyncio.ensure_future(self._sleep_fn(duration))
         wake = asyncio.ensure_future(self._wake.wait())
+        rescheduled = asyncio.ensure_future(self._interval_changed.wait())
+        waiters = {sleep, wake, rescheduled}
+        commands = None
+        if self._commands_may_wake():
+            commands = asyncio.ensure_future(self._commands_ready.wait())
+            waiters.add(commands)
         try:
-            await asyncio.wait({sleep, wake}, return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
         finally:
-            for pending in (sleep, wake):
+            for pending in waiters:
                 pending.cancel()
-            await asyncio.gather(sleep, wake, return_exceptions=True)
+            await asyncio.gather(*waiters, return_exceptions=True)
+        if self._wake.is_set() or (sleep.done() and not sleep.cancelled()):
+            return _TIMEOUT
+        if commands is not None and self._command_queue:
+            return _COMMANDS
+        if self._interval_changed.is_set():
+            return _RESCHEDULE
+        return _TIMEOUT
 
     def get_state(self) -> AppState:
         """Return a frozen copy of the current application state."""
         return self._state
 
-    def enqueue_command(self, key: str, value: int | bool) -> None:
+    def enqueue_command(self, key: str, value: int | float | bool) -> None:
         """
         Enqueue a command to be applied to the pump.
 
@@ -196,6 +254,21 @@ class PollLoop:
         if len(self._command_queue) >= 100:
             raise QueueFullError("Command queue is full (100 entries)")
         self._command_queue.append(Command(key=key, value=value))
+        self._commands_ready.set()
+
+    def enqueue_commands(self, commands: Sequence[tuple[str, int | float | bool]]) -> None:
+        """
+        Enqueue several commands all-or-nothing.
+
+        Raises:
+            QueueFullError: If they do not all fit; nothing is queued then.
+        """
+        if len(self._command_queue) + len(commands) > 100:
+            raise QueueFullError("Command queue is full (100 entries)")
+        for key, value in commands:
+            self._command_queue.append(Command(key=key, value=value))
+        if commands:
+            self._commands_ready.set()
 
     def on_state_changed(self, callback: Callable[[AppState, AppState], None]) -> None:
         """
@@ -267,7 +340,7 @@ class PollLoop:
 
         return replace(new_state, poll_error_count=poll_error_count)
 
-    async def _apply_commands(self) -> None:
+    async def _apply_commands(self, between_polls: bool = False) -> None:
         """
         Apply all queued commands via client.write().
 
@@ -275,23 +348,43 @@ class PollLoop:
         copy taken before the await, so a config update received during the write (or made by a
         subscriber callback) is kept. Each result is published before the next write (P4.5).
         """
-        while self._command_queue:
+        # Only the commands queued now: later arrivals wait for the next drain, so a steady stream
+        # cannot hold back the next poll and the availability check.
+        pending = len(self._command_queue)
+        while self._command_queue and pending > 0:
+            pending -= 1
+            # Between polls only until the next poll is due, recomputed before each write so an
+            # interval change made during a write applies to the rest of the burst.
+            if between_polls and self._monotonic() >= self._cycle_start + self._poll_interval_s:
+                return  # the rest follows that poll
             command = self._command_queue.popleft()
             failed = False
             try:
                 result = await self._client.write(command.key, command.value)
             except Exception as e:
                 # Exception path: log at error level with diagnostics (P4.4)
-                logger.error(f"Write {command.key}={command.value} raised exception: {type(e).__name__}: {e}")
-                key, status, failed = command.key, "failed", True
+                self._throttle.error(
+                    WRITE_RAISED,
+                    "Write %s=%s raised exception: %s: %s",
+                    command.key,
+                    command.value,
+                    type(e).__name__,
+                    safe_text(e),
+                )
+                key, status, failed, read_back = command.key, "failed", True, None
             else:
                 key, status = result.key, result.status
+                read_back = result.read_back if status in ("confirmed", "mismatch") else None
                 logger.debug(f"Write {command.key}={command.value} -> {result.status}")
                 if result.status == "failed":
                     # Normal failure path: log at error level (P4.4)
-                    logger.error(
-                        f"Write {command.key}={command.value} failed: {result.status} "
-                        f"(exception_code={result.exception_code})"
+                    self._throttle.error(
+                        WRITE_FAILED,
+                        "Write %s=%s failed: %s (exception_code=%s)",
+                        command.key,
+                        command.value,
+                        result.status,
+                        result.exception_code,
                     )
                     failed = True
 
@@ -300,7 +393,11 @@ class PollLoop:
             after = replace(
                 before,
                 last_write=LastWrite(
-                    key=key, attempted_value=command.value, result=status, timestamp=datetime.now(UTC)
+                    key=key,
+                    attempted_value=command.value,
+                    result=status,
+                    timestamp=datetime.now(UTC),
+                    read_back=read_back,
                 ),
                 write_error_count=before.write_error_count + (1 if failed else 0),
             )
@@ -330,7 +427,9 @@ class PollLoop:
             new_config: New config
         """
         self._config = new_config
-        self._poll_interval_s = new_config.control.poll_interval_s
+        if new_config.control.poll_interval_s != self._poll_interval_s:
+            self._poll_interval_s = new_config.control.poll_interval_s
+            self._interval_changed.set()
 
         # Atomically refresh the frozen state's ControlSettings (P8.2)
         self._state = replace(

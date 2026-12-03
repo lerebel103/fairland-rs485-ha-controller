@@ -68,7 +68,7 @@ uv run python -m app.modbus.write_check <host> --output write-check.json
 `--keys power_mode,power` narrows the run. Exit status 0 means every value was confirmed and everything restored; 1 means everything was restored but something was not confirmed; 3 means a register could not be confirmed as restored, and the report starts with what to set back by hand.
 
 ## Home Assistant
-Not yet checked against a real pump or Home Assistant. The device appears through MQTT discovery. Its Configuration section on the device page has three settings: gateway host, gateway port and poll interval (1 to 30 s, default 5 s). They are text boxes. Changing the host or port reconnects the gateway. Broker settings stay in `config.yaml`. All entities are read-only. Entities whose meaning is not yet verified are disabled by default; enable them on the device page.
+Not yet checked against a real pump or Home Assistant. The device appears through MQTT discovery. Its Configuration section on the device page has three settings: gateway host, gateway port and poll interval (1 to 30 s, default 5 s). They are text boxes. Changing the host or port reconnects the gateway. Broker settings stay in `config.yaml`. Sensors are read-only. On a verified board profile (`mwh366` is) the device also has controls: a power switch, selects for operating mode and power mode, a number for each of the three setpoints, and a climate entity with hvac modes off, auto, heat and cool, a target temperature and the four power modes as presets. The controls show what the pump reports, not what was commanded. A change is written straight away and the value the pump reads back shows within about a second (up to a few seconds if a poll is running), and a setting the pump refuses simply snaps back. Turbo is not taken by the pump without water flow, and the entity then keeps showing the real power mode. A board profile that is not verified gets no controls. The device page shows inlet, outlet and ambient temperature, compressor current and estimated power, running, defrosting and the fault entities as sensors. The other readings (refrigerant temperatures, compressor speed and frequencies, fan speed, expansion valve, PFC and supply voltage, setpoint limits, DIN/OUT) are under Diagnostic. Power, modes and setpoints appear only as controls. Entities whose meaning is not yet verified are disabled by default; enable them on the device page.
 ## Quick start
 
 Not usable yet. Once the controller is implemented:
@@ -78,6 +78,8 @@ cp config.yaml.example config.yaml
 # Edit config.yaml with your MQTT broker and gateway address
 make up
 ```
+
+`make up` builds the image with the version from `git describe` (a release tag such as `v0.1.0`, or the commit after it) and starts it. The version is the first line of the log and the device's software version in Home Assistant. A plain `docker compose up --build` works too, but reports `dev`.
 
 ## Development
 

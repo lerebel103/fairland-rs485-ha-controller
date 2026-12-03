@@ -1,6 +1,9 @@
 services:
   fairland-rs485-ha-controller:
-    build: .
+    build:
+      context: .
+      args:
+        VERSION: ${VERSION:-dev}  # `make up` passes `git describe`, so the log and Home Assistant show it
     image: fairland-rs485-ha-controller:latest
     pull_policy: never
     container_name: fairland-rs485-ha-controller

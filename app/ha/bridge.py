@@ -16,15 +16,22 @@ import json
 import logging
 import random
 import re
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import AbstractAsyncContextManager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Protocol
 
 import aiomqtt
 
 from app.ha import topics
-from app.ha.discovery import HOST_PATTERN, build_discovery
+from app.ha.controls import ControlHandler, build_controls
+from app.ha.discovery import (
+    HOST_PATTERN,
+    build_discovery,
+    control_discovery_topics,
+    retired_discovery_topics,
+    superseded_discovery_topics,
+)
 from app.ha.keys import Keys
 from app.ha.ports import PollSnapshot, SettingsPort
 from app.ha.settings import INTERVAL, SettingsHandler
@@ -36,6 +43,7 @@ from app.ha.state import (
     advance_link,
     availability_message,
     build_state_messages,
+    control_state_messages,
     unnamed_values,
 )
 from app.log_throttle import LogThrottle, safe_text
@@ -192,6 +200,7 @@ class HaBridge:
         settings_handler: SettingsHandler,
         settings: SettingsPort,
         *,
+        control_handler: ControlHandler | None = None,
         throttle: LogThrottle | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         rng: Callable[[], float] = random.random,
@@ -204,6 +213,9 @@ class HaBridge:
         self._connector = connector
         self._handler = settings_handler
         self._settings = settings
+        self._controls = build_controls(profile)
+        self._control_handler = control_handler
+        self._control_topics = frozenset(control_handler.command_topics) if control_handler is not None else frozenset()
         self._throttle = throttle or LogThrottle(log)
         self._sleep = sleep
         self._rng = rng
@@ -211,13 +223,15 @@ class HaBridge:
         self._will = Will(topics.app_availability(node), "offline", 1, True)
         self._commands = {topics.setting_command(node, key) for key in ("gateway_host", "gateway_port", INTERVAL)}
         self._slot: PollSnapshot | None = None
+        self._latest: PollSnapshot | None = None  # the newest offered pass, merged with later read-backs
         self._event = asyncio.Event()
+        self._publish_lock = asyncio.Lock()  # one publisher at a time: a replay never overtakes a newer snapshot
         self._stop = asyncio.Event()
         self._closing = False
         self._attempt = 0
         self._session: MqttSession | None = None
         self._link = PumpLink(0, False)
-        self._diag = Diagnostics(0, 0, 0, None, version, profile.key)
+        self._diag = Diagnostics(0, 0, 0, None, profile.key)
         self._cache_state: list[Message] = []
         self._cache_avail: Message | None = None
         self._published_state = False  # the first state message of this run has been logged
@@ -233,8 +247,26 @@ class HaBridge:
         if unnamed:
             self._throttle.warning(Keys.UNNAMED, "raw value has no name in the board profile: %s", ", ".join(unnamed))
         self._link = advance_link(self._link, snapshot)
+        if self._control_handler is not None:
+            self._control_handler.observe(snapshot.values, self._link.online)
         self._diag = advance_diagnostics(self._diag, snapshot, len(unnamed))
+        self._latest = snapshot
         self._slot = snapshot
+        self._event.set()
+
+    def offer_values(self, values: Mapping[str, float | int | bool]) -> None:
+        """Publish values a write just read back, without counting a pass (spec K8).
+
+        Link, diagnostics and poll timing stay as the last pass left them (K8.3). Ignored until a
+        pass has been offered (K8.4).
+        """
+        if self._latest is None or not values:
+            return
+        merged = replace(self._latest, values={**self._latest.values, **values})
+        self._latest = merged
+        if self._control_handler is not None:
+            self._control_handler.observe(merged.values, self._link.online)
+        self._slot = merged
         self._event.set()
 
     async def shutdown(self) -> None:
@@ -310,7 +342,7 @@ class HaBridge:
             await self._process(session, taken)  # the newest snapshot goes out before `online` (P11.3)
         else:
             await self._publish_cached(session)
-        for topic in (*sorted(self._commands), topics.HA_STATUS_TOPIC):
+        for topic in (*sorted(self._commands), *sorted(self._control_topics), topics.HA_STATUS_TOPIC):
             await session.subscribe(topic, 1)
         await self._pub(session, self._will.topic, "online", retain=True)
         log.info(
@@ -362,31 +394,41 @@ class HaBridge:
         entries = build_discovery(self._profile, self._node, self._version, self._handler.interval, self._settings)
         for topic, payload in entries:
             await self._pub(session, topic, json.dumps(payload), retain=True)
+        if not self._controls:  # K1.1: remove what an earlier run with a writable profile left behind
+            for topic in control_discovery_topics(self._profile, self._node):
+                await self._pub(session, topic, "", retain=True)
+        for topic in retired_discovery_topics(self._node):  # entities earlier versions published (P9.5)
+            await self._pub(session, topic, "", retain=True)
+        for topic in superseded_discovery_topics(self._profile, self._node):  # P8.7: sensors a control replaced
+            await self._pub(session, topic, "", retain=True)
 
     async def _publish_cached(self, session: MqttSession) -> None:
-        if self._cache_avail is None:
-            # No pass yet: overwrite whatever `online` a previous run left retained (the link starts offline)
-            self._cache_avail = availability_message(self._node, self._link.online)
-        await self._send_all(session, [self._cache_avail])
-        self._pump_sent = self._cache_avail.payload
-        await self._send_all(session, self._cache_state)
+        async with self._publish_lock:
+            if self._cache_avail is None:
+                # No pass yet: overwrite whatever `online` a previous run left retained (the link starts offline)
+                self._cache_avail = availability_message(self._node, self._link.online)
+            await self._send_all(session, [self._cache_avail])
+            self._pump_sent = self._cache_avail.payload
+            await self._send_all(session, self._cache_state)
 
     async def _process(self, session: MqttSession, snapshot: PollSnapshot) -> None:
-        self._cache_state = build_state_messages(self._profile, self._node, snapshot, self._diag)
-        self._cache_avail = availability_message(self._node, self._link.online)
-        if self._cache_avail.payload != self._pump_sent:
-            await self._send_all(session, [self._cache_avail])
-            log.info(
-                "heat pump is %s (%d blocks read, %d failed)",
-                self._cache_avail.payload,
-                snapshot.blocks_ok,
-                snapshot.blocks_failed,
-            )
-            self._pump_sent = self._cache_avail.payload
-        await self._send_all(session, self._cache_state)
-        if not self._published_state:
-            self._published_state = True
-            log.info("published the first heat pump state to Home Assistant (%d messages)", len(self._cache_state))
+        async with self._publish_lock:
+            self._cache_state = build_state_messages(self._profile, self._node, snapshot, self._diag)
+            self._cache_state += control_state_messages(self._profile, self._node, snapshot.values, self._controls)
+            self._cache_avail = availability_message(self._node, self._link.online)
+            if self._cache_avail.payload != self._pump_sent:
+                await self._send_all(session, [self._cache_avail])
+                log.info(
+                    "heat pump is %s (%d blocks read, %d failed)",
+                    self._cache_avail.payload,
+                    snapshot.blocks_ok,
+                    snapshot.blocks_failed,
+                )
+                self._pump_sent = self._cache_avail.payload
+            await self._send_all(session, self._cache_state)
+            if not self._published_state:
+                self._published_state = True
+                log.info("published the first heat pump state to Home Assistant (%d messages)", len(self._cache_state))
 
     # -- incoming ----------------------------------------------------------------------------
 
@@ -398,6 +440,10 @@ class HaBridge:
                     await self._publish_discovery(session)
                     await self._send_all(session, self._handler.startup_messages())
                     await self._publish_cached(session)
+            elif message.topic in self._control_topics and self._control_handler is not None:
+                replies = self._control_handler.handle(message.topic, message.payload, message.retain)
+                async with self._publish_lock:
+                    await self._send_all(session, replies)
             elif message.topic in self._commands:
                 replies = await self._handler.handle(message.topic, message.payload, message.retain)
                 await self._send_all(session, replies)
