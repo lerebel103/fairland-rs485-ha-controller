@@ -34,7 +34,7 @@ class Command:
     """A command to be applied to the pump."""
 
     key: str
-    value: int | bool
+    value: int | float | bool
 
 
 class PollLoop:
@@ -182,7 +182,7 @@ class PollLoop:
         """Return a frozen copy of the current application state."""
         return self._state
 
-    def enqueue_command(self, key: str, value: int | bool) -> None:
+    def enqueue_command(self, key: str, value: int | float | bool) -> None:
         """
         Enqueue a command to be applied to the pump.
 

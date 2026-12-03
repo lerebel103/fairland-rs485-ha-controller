@@ -11,6 +11,7 @@ from typing import Any
 import aiomqtt
 from pymodbus.exceptions import ConnectionException, ModbusIOException
 
+from app.ha.ports import CommandRejectedError
 from app.modbus.readonly_link import BlockResult, BlockSpec
 
 
@@ -180,6 +181,19 @@ class FakeSettings:
         self.updates.append(dict(changes))
         for name, value in changes.items():
             setattr(self, name, value)
+
+
+class FakeCommands:
+    """A `CommandPort` that records what was queued. Set `reject` to make `enqueue` refuse."""
+
+    def __init__(self, *, reject: bool = False) -> None:
+        self.calls: list[tuple[str, bool | int | float]] = []
+        self.reject = reject
+
+    def enqueue(self, key: str, value: bool | int | float) -> None:
+        if self.reject:
+            raise CommandRejectedError("queue full")
+        self.calls.append((key, value))
 
 
 class FakeGateway:

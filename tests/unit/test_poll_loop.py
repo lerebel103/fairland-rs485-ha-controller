@@ -322,6 +322,45 @@ class TestCommandQueue:
         assert state.last_write.result == "failed"
 
 
+class TestDecimalCommands:
+    """A decimal value reaches the client unchanged; client errors do not stop the queue (L3.4)."""
+
+    @pytest.mark.asyncio
+    async def test_float_reaches_client_unchanged(self, poll_loop, mock_client):
+        poll_loop.enqueue_command("target_temp_heating", 28.5)
+        mock_client.poll.return_value = make_snapshot()
+        mock_client.write.return_value = WriteResult(
+            key="target_temp_heating", status=WriteStatus.CONFIRMED, written=28.5, read_back=28.5
+        )
+
+        task = asyncio.create_task(poll_loop.run())
+        await asyncio.sleep(0.1)
+        await poll_loop.stop()
+        await task
+
+        mock_client.write.assert_called_once_with("target_temp_heating", 28.5)
+        assert isinstance(mock_client.write.call_args.args[1], float)
+
+    @pytest.mark.asyncio
+    @pytest.mark.parametrize("error", [ValueError("off step"), PermissionError("unverified")])
+    async def test_client_error_is_a_failed_write_and_later_commands_run(self, poll_loop, mock_client, error):
+        poll_loop.enqueue_command("target_temp_heating", 28.25)
+        poll_loop.enqueue_command("power", True)
+        mock_client.poll.return_value = make_snapshot()
+        mock_client.write.side_effect = [
+            error,
+            WriteResult(key="power", status=WriteStatus.CONFIRMED, written=True, read_back=True),
+        ]
+
+        task = asyncio.create_task(poll_loop.run())
+        await asyncio.sleep(0.1)
+        await poll_loop.stop()
+        await task
+
+        assert [c.args for c in mock_client.write.call_args_list] == [("target_temp_heating", 28.25), ("power", True)]
+        assert poll_loop.get_state().last_write.result == "confirmed"
+
+
 class TestGracefulShutdown:
     """Tests for graceful shutdown."""
 

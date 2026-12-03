@@ -37,3 +37,13 @@ class SettingsPort(Protocol):
 
 class GatewayPort(Protocol):
     async def reconnect(self, host: str, port: int) -> None: ...
+
+
+class CommandRejectedError(Exception):
+    """The command queue refused the command (queue full or refused); nothing was queued."""
+
+
+class CommandPort(Protocol):
+    def enqueue(self, key: str, value: bool | int | float) -> None:
+        """Queue one write for the poll loop. Raise `CommandRejectedError` if it is not queued."""
+        ...

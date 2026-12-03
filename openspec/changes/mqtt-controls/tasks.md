@@ -6,15 +6,15 @@ Read only `design.md`, the delta specs, this file and the files listed in the de
 
 ## 1. Poll loop value type
 
-- [ ] 1.1 Widen `Command.value` and `PollLoop.enqueue_command` to `int | float | bool` in `app/control/poll_loop.py`. Tests in `tests/unit/test_poll_loop.py`: a float reaches a fake client unchanged, and a `ValueError` from the client is recorded as a failed write while later commands still run. Covers L3.4. Verify: `uv run pytest tests/unit/test_poll_loop.py -q`, `make check`.
+- [x] 1.1 Widen `Command.value` and `PollLoop.enqueue_command` to `int | float | bool` in `app/control/poll_loop.py`. Tests in `tests/unit/test_poll_loop.py`: a float reaches a fake client unchanged, and a `ValueError` from the client is recorded as a failed write while later commands still run. Covers L3.4. Verify: `uv run pytest tests/unit/test_poll_loop.py -q`, `make check`.
 
 ## 2. Ports and topics
 
-- [ ] 2.1 Add `CommandPort` and `CommandRejectedError` to `app/ha/ports.py`, `control_command` and `control_state` to `app/ha/topics.py`, `FakeCommands` to `tests/unit/fakes.py`. Tests in `tests/unit/test_ha_topics.py`. Verify: `uv run pytest tests/unit/test_ha_topics.py -q`, `make check`.
+- [x] 2.1 Add `CommandPort` and `CommandRejectedError` to `app/ha/ports.py`, `control_command` and `control_state` to `app/ha/topics.py`, `FakeCommands` to `tests/unit/fakes.py`. Tests in `tests/unit/test_ha_topics.py`. Verify: `uv run pytest tests/unit/test_ha_topics.py -q`, `make check`.
 
 ## 3. Control catalogue
 
-- [ ] 3.1 Create `app/ha/controls.py` with `ControlSpec` and `build_controls(profile)`. Tests in `tests/unit/test_ha_controls.py`: an unverified profile gives `()`; shipped `mwh366` and a verified `mwh298` give the full set in K1.2 including `climate`; a verified profile with `operating_mode` removed from its allowlist gives no `climate` and no operating-mode select; every spec's key satisfies `profile.may_write`. Covers K1.1–K1.3. Verify: `uv run pytest tests/unit/test_ha_controls.py -q`, `make check`.
+- [x] 3.1 Create `app/ha/controls.py` with `ControlSpec` and `build_controls(profile)`. Tests in `tests/unit/test_ha_controls.py`: an unverified profile gives `()`; shipped `mwh366` and a verified `mwh298` give the full set in K1.2 including `climate`; a verified profile with `operating_mode` removed from its allowlist gives no `climate` and no operating-mode select; every spec's key satisfies `profile.may_write`. Covers K1.1–K1.3. Verify: `uv run pytest tests/unit/test_ha_controls.py -q`, `make check`.
 
 ## 4. Discovery and state
 

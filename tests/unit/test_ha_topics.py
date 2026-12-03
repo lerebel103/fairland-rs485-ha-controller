@@ -23,6 +23,8 @@ def test_topics_match_design_table() -> None:
     assert topics.diagnostic_state(NODE, "uptime") == "fairland/pool_heat_pump/diagnostic/uptime/state"
     assert topics.setting_state(NODE, "gateway_host") == "fairland/pool_heat_pump/settings/gateway_host/state"
     assert topics.setting_command(NODE, "gateway_host") == "fairland/pool_heat_pump/settings/gateway_host/set"
+    assert topics.control_command(NODE, "power") == "fairland/pool_heat_pump/control/power/set"
+    assert topics.control_state(NODE, "power") == "fairland/pool_heat_pump/control/power/state"
     assert (
         topics.discovery_topic("sensor", NODE, "inlet_temp") == "homeassistant/sensor/pool_heat_pump_inlet_temp/config"
     )
