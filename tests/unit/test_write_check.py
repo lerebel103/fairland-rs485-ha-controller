@@ -505,22 +505,57 @@ def test_a_stop_during_the_bus_gap_sends_no_test_write():
     assert exit_status(run) == EXIT_INTERRUPTED
 
 
-@pytest.mark.parametrize(("lost_at", "restore_writes"), [(10, 2), (11, 1)])
-def test_a_drop_during_the_restore_reconnects_and_reads_before_writing_again(lost_at, restore_writes):
-    # Requests: 0 read, 1..9 the sweep, 10 the restore write, 11 its read-back.
-    pump, clock = pump_for(fail_at={lost_at: "lost"})
-
+def _reopen_for(pump, clock):
     async def reopen():
         pump.connected = True
         return link_for(pump, clock, keys=("power_mode",))
 
-    run = go(pump, clock, keys=("power_mode",), reopen=reopen)
+    return reopen
+
+
+def test_a_drop_before_the_restore_was_applied_is_a_manual_action_with_no_second_write():
+    """W4.1, W4.4: the restore is written at most once; after the reconnect it is only re-read."""
+    # Requests: 0 read, 1..9 the sweep, 10 the restore write (lost, not applied), then reconnect and re-read.
+    pump, clock = pump_for(fail_at={10: "lost"})
+    run = go(pump, clock, keys=("power_mode",), reopen=_reopen_for(pump, clock))
     assert run.reconnected
     restore = by_key(run, "power_mode").restore
+    assert restore is not None and not restore.confirmed
+    assert restore.reason == (
+        "connection lost during the restore (restore write connection_lost); re-read after reconnecting shows 3"
+    )  # the first write's outcome stays in the report (review finding 3)
+    assert run.manual_actions == (ManualAction("power_mode", H, 1, 0, 3),)
+    assert [w for w in pump.writes() if w == ("write_register", 1, 0)] == [("write_register", 1, 0)]
+    assert exit_status(run) == EXIT_NOT_RESTORED
+
+
+def test_a_drop_after_the_restore_was_applied_is_confirmed_by_the_re_read():
+    """W4.4: lost only in its read-back; the re-read shows the original, and the report says how."""
+    pump, clock = pump_for(fail_at={11: "lost"})
+    run = go(pump, clock, keys=("power_mode",), reopen=_reopen_for(pump, clock))
+    restore = by_key(run, "power_mode").restore
     assert restore is not None and restore.confirmed
+    assert "confirmed by a re-read after reconnecting (restore write acknowledged)" == restore.reason
+    assert [w for w in pump.writes() if w == ("write_register", 1, 0)] == [("write_register", 1, 0)]
     assert pump.image[(H, 1)] == 0
-    # The write lost before it was applied is sent again once (2 attempts); one lost only in its read-back is not.
-    assert [w for w in pump.writes() if w == ("write_register", 1, 0)] == [("write_register", 1, 0)] * restore_writes
+    assert exit_status(run) == EXIT_OK  # every value confirmed and the register restored
+
+
+def test_a_refused_restore_with_a_lost_read_back_is_not_written_again():
+    """Review finding 2: a refusal is an answer, not a drop: no reconnect, no second write."""
+    pump, clock = pump_for(fail_at={11: "lost"}, refuse=lambda t, a, v: 4 if (t, a, v) == (H, 1, 0) else None)
+    opened = []
+
+    async def reopen():
+        opened.append(1)
+        pump.connected = True
+        return link_for(pump, clock, keys=("power_mode",))
+
+    run = go(pump, clock, keys=("power_mode",), reopen=reopen)
+    assert opened == []
+    assert [w for w in pump.writes() if w == ("write_register", 1, 0)] == [("write_register", 1, 0)]
+    assert run.manual_actions and run.manual_actions[0].name == "power_mode"
+    assert exit_status(run) == EXIT_NOT_RESTORED
 
 
 def test_a_lost_connection_reconnects_once_and_restores():

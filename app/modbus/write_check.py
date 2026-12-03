@@ -393,19 +393,18 @@ class _Runner:
             return self._manual(register, original, None, self._reconnect_failure)
         w = await self.link.write(register.table, register.address, original)
         back = await self.link.read_block(spec)
-        if self.link.connection_lost and FailReason.CONNECTION_LOST in (w.reason, back.reason):
-            # The connection dropped during the restore. Reconnect once and read before deciding on a write:
-            # the first write may have been applied, so a blind replay is not allowed (W4.4).
+        if (
+            self.link.connection_lost
+            and FailReason.CONNECTION_LOST in (w.reason, back.reason)
+            and w.outcome is not Outcome.REFUSED
+        ):
+            # The connection dropped during the restore. Reconnect once and only re-read: the restore is
+            # written at most once (W4.1, W4.4), so a value other than the original is a manual action.
             if not await self._reconnect():
                 return self._manual(register, original, None, self._reconnect_failure)
-            w = None
             back = await self.link.read_block(spec)
-            if back.outcome is Outcome.OK and back.values is not None and back.values[offset] != original:
-                w = await self.link.write(register.table, register.address, original)  # the one recovery write
-                back = await self.link.read_block(spec)
+            return self._after_reconnect_read(register, spec, offset, original, baseline, w, back)
         last = back.values[offset] if back.outcome is Outcome.OK and back.values is not None else None
-        if w is None:
-            w = WriteOutcome(register.table, register.address, original, Outcome.OK)  # applied before the drop
         if w.outcome is Outcome.OK and not w.unconfirmed and last is not None and last != original:
             # The pump may apply a value late: read once more after the settle time. Never a second write.
             await self.sleep(self.settle_s)
@@ -424,6 +423,31 @@ class _Runner:
         left = self._changes(spec, baseline, back.values, offset)
         self._record_left(spec, left)
         return RestoreCheck(True, last, left)
+
+    def _after_reconnect_read(
+        self,
+        register: Register,
+        spec: BlockSpec,
+        offset: int,
+        original: int,
+        baseline: tuple[int, ...],
+        w: WriteOutcome,
+        back: BlockResult,
+    ) -> RestoreCheck:
+        """Judge a restore from the one re-read after a reconnect. The first write's outcome stays in the report."""
+        first = f"restore write {_why(w)}" if w.outcome is not Outcome.OK else "restore write acknowledged"
+        trusted = back.outcome is Outcome.OK and back.values is not None and not back.unconfirmed
+        last = back.values[offset] if trusted and back.values is not None else None
+        if last != original:
+            why = f"connection lost during the restore ({first}); re-read after reconnecting " + (
+                f"shows {last}" if last is not None else f"failed ({_why(back)})"
+            )
+            left = self._changes(spec, baseline, back.values, offset) if trusted and back.values else ()
+            return self._manual(register, original, last, why, left)
+        assert back.values is not None
+        left = self._changes(spec, baseline, back.values, offset)
+        self._record_left(spec, left)
+        return RestoreCheck(True, last, left, reason=f"confirmed by a re-read after reconnecting ({first})")
 
     _reconnect_failure = "connection lost"
 
