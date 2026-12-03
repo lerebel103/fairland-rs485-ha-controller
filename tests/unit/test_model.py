@@ -136,7 +136,7 @@ def test_default_unit_id_outside_its_range_is_rejected():
 
 
 def test_may_write_is_false_when_unverified():
-    for profile in (mwh298.PROFILE, mwh366.PROFILE):
+    for profile in (mwh298.PROFILE, replace(mwh366.PROFILE, verification=Verification.UNVERIFIED)):
         assert profile.verification is Verification.UNVERIFIED
         assert not any(profile.may_write(r.key) for r in profile.registers)
 
@@ -144,7 +144,18 @@ def test_may_write_is_false_when_unverified():
 def test_may_write_is_true_only_for_intended_keys_when_verified():
     profile = replace(mwh366.PROFILE, verification=Verification.VERIFIED)
     allowed = {r.key for r in profile.registers if profile.may_write(r.key)}
-    assert allowed == profile.intended_writable_keys == {"power", "power_mode"}
+    assert (
+        allowed
+        == profile.intended_writable_keys
+        == {
+            "power",
+            "operating_mode",
+            "power_mode",
+            "target_temp_auto",
+            "target_temp_heating",
+            "target_temp_cooling",
+        }
+    )
     assert not profile.may_write("nope")
 
 

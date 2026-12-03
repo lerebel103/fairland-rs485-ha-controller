@@ -458,7 +458,7 @@ def test_the_board_line_is_first():
     first = render(make_run()).splitlines()[0]
     assert first == "board: mwh298 (MWH216 / MWH298) — profile unverified"
     first = render(make_run(profile=P366), P366).splitlines()[0]
-    assert first == "board: mwh366 (MWH366 / MWH367 / MWH381) — profile unverified"
+    assert first == "board: mwh366 (MWH366 / MWH367 / MWH381) — profile verified"
 
 
 # A board that defines only the MWH366 protocol header: no faults, no summary registers beyond

@@ -18,7 +18,7 @@ Fairland builds pool heat pumps that are sold under its own name and under many 
 
 | Board family | Example models | Status |
 |---|---|---|
-| MWH366 / MWH367 / MWH381 | TiLAB TurboSilence AXCR21V (reference unit, MWH366-V9); likely the rest of the AXCR series | Target. Being verified on the reference unit; see [docs/hardware/mwh366-v9.md](docs/hardware/mwh366-v9.md) |
+| MWH366 / MWH367 / MWH381 | TiLAB TurboSilence AXCR21V (reference unit, MWH366-V9); likely the rest of the AXCR series | Target. Register map verified on the reference unit (reads and writes, 2026-12-03); see [docs/hardware/mwh366-v9.md](docs/hardware/mwh366-v9.md) |
 | MWH216 / MWH298 | Fairland InverX (IXR / IXCR), Inverter Plus (IPHCR), Pool Systems IPS Pro | Map taken from the vendor table and community projects; not tested by this project |
 
 To find your family, read the model printed on the main control board. Reports from other models are welcome, and a new family is added as a new profile.
@@ -33,7 +33,7 @@ Opening the unit exposes mains voltage and may affect the warranty.
 
 ## Register map
 
-[docs/modbus-map.md](docs/modbus-map.md) holds the transport, the bus rules and the write policy. The registers of each board family are on [docs/boards/mwh366.md](docs/boards/mwh366.md) (the default, incomplete until the vendor table is found) and [docs/boards/mwh298.md](docs/boards/mwh298.md). Neither is verified on the reference unit, so the app writes nothing to the pump.
+[docs/modbus-map.md](docs/modbus-map.md) holds the transport, the bus rules and the write policy. The registers of each board family are on [docs/boards/mwh366.md](docs/boards/mwh366.md) (the default, verified on the reference unit) and [docs/boards/mwh298.md](docs/boards/mwh298.md) (unverified, so the app never writes to it).
 
 ## Verifying your heat pump
 
@@ -56,6 +56,16 @@ docker run --rm -it --network host lerebel103/fairland-rs485-ha-controller .venv
 `--framing rtu` sends RTU frames over TCP, for a gateway that passes bytes through instead of converting Modbus TCP (if the probe gets no reply at all, check this first). `--keep-going` reads every block even after repeated failures. `--board` selects the board family (`mwh366`, the default, or `mwh298`; `--help` lists them) and with it the read plan, the unit id default and range, and the register names in the report. `--extended` also reads the blocks outside the vendor's allowed first addresses; it exists for `mwh298` only, and its values are reported as unverified. `--output` saves a JSON transcript, which holds no host name. Run with `--help` for the exit statuses.
 
 Record the results in the verification table on your board's page, for example [docs/boards/mwh366.md](docs/boards/mwh366.md#verification-on-the-axcr21v), with the date, and keep the transcript as evidence.
+
+### Write check
+
+The probe cannot show that a register takes a write. The write check does, and its output is the evidence for marking a board verified. **It writes to the pump.** It changes only power, operating mode, power mode and the three setpoints, sets each one to every value in its range, reads it back straight away and after 5 s (`--settle`), then sets it back to its original value and confirms it. A full run sends 74 test writes and takes about 7 minutes. It needs the same preconditions as the probe, plus no water flow so the compressor cannot start, and you must type `write` at its prompt (it cannot run unattended).
+
+```bash
+uv run python -m app.modbus.write_check <host> --output write-check.json
+```
+
+`--keys power_mode,power` narrows the run. Exit status 0 means every value was confirmed and everything restored; 1 means everything was restored but something was not confirmed; 3 means a register could not be confirmed as restored, and the report starts with what to set back by hand.
 
 ## Home Assistant
 Not yet checked against a real pump or Home Assistant. The device appears through MQTT discovery. Its Configuration section on the device page has three settings: gateway host, gateway port and poll interval (1 to 30 s, default 5 s). They are text boxes. Changing the host or port reconnects the gateway. Broker settings stay in `config.yaml`. All entities are read-only. Entities whose meaning is not yet verified are disabled by default; enable them on the device page.
