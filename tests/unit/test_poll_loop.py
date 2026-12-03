@@ -1186,3 +1186,36 @@ class TestReviewRoundTwo:
         await until(lambda: len(sleeper.calls) == 2)
         assert sleeper.calls[1] == pytest.approx(5.0)
         await finish(loop, task)
+
+
+async def test_commands_arriving_during_the_post_poll_drain_wait_for_the_next_poll(config):
+    """Review: a steady stream of commands must not hold the loop in the post-poll drain."""
+    clock, sleeper = Clock(), Sleeper()
+    holder = []
+
+    class Refilling(GatedClient):
+        async def write(self, key, value):
+            if len(self.writes) > 20:
+                await asyncio.sleep(0)  # let a failing run time out instead of spinning
+            holder[0].enqueue_command("power_mode", 1)  # a new command arrives during every write
+            clock.now += 20.0  # past the next poll: later drains between polls stop at once
+            return await super().write(key, value)
+
+    client = Refilling()
+    loop = make_loop(client, config, sleep_fn=sleeper, monotonic=clock)
+    holder.append(loop)
+    task = asyncio.create_task(loop.run())
+    await until(lambda: len(sleeper.calls) == 1)
+    sleeper.release()
+    await until(lambda: client.polls == 1 and len(sleeper.calls) == 2)
+    client.poll_gate = asyncio.Event()
+    clock.now += 10.0
+    sleeper.release()
+    await until(lambda: client.polls == 2)
+    loop.enqueue_commands([("power_mode", 0), ("power_mode", 2)])  # arrive during the poll
+    first_gate, client.poll_gate = client.poll_gate, asyncio.Event()  # holds poll 3 open
+    first_gate.set()
+    await until(lambda: client.polls == 3)  # the loop got back to polling
+    assert client.writes == [("power_mode", 0), ("power_mode", 2)]  # the refills stay queued
+    client.poll_gate.set()
+    await finish(loop, task)

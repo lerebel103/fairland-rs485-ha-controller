@@ -4,7 +4,6 @@ import asyncio
 import logging
 import signal
 from datetime import UTC, datetime
-from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -21,7 +20,7 @@ from app.main import (
     main_async,
 )
 from app.modbus.boards import mwh298, mwh366
-from app.modbus.client import PollSnapshot
+from app.modbus.client import PollSnapshot, WriteResult, WriteStatus
 from app.modbus.model import Table
 from app.modbus.readonly_link import BlockResult, BlockSpec, Framing, Outcome
 from app.version import __version__
@@ -275,7 +274,8 @@ class FakeClient:
 
     async def write(self, key, value):
         self.writes.append((key, value))
-        return SimpleNamespace(key=key, status="confirmed", exception_code=None)
+        raw = int(value)
+        return WriteResult(key, WriteStatus.CONFIRMED, raw, read_back=raw)
 
     async def poll(self):
         if self.fail:
@@ -298,6 +298,7 @@ class FakeBridge:
         self.profile, self.node, self.version, self.broker = profile, node, version, broker
         self.handler, self.settings, self.control_handler = handler, settings, control_handler
         self.offered = []
+        self.offered_values = []
         self.shutdowns = 0
         FakeBridge.instances.append(self)
 
@@ -305,6 +306,9 @@ class FakeBridge:
         self.offered.append(snapshot)
         if self.control_handler is not None:  # as the real bridge does
             self.control_handler.observe(snapshot.values, snapshot.blocks_ok >= 1)
+
+    def offer_values(self, values):
+        self.offered_values.append(dict(values))
 
     async def run(self):
         await asyncio.Event().wait()
@@ -440,7 +444,7 @@ async def test_an_unverified_profile_subscribes_no_control_topic(tmp_path, monke
     assert FakeBridge.instances[0].control_handler.command_topics == ()
 
 
-async def test_a_valid_command_reaches_the_poll_loop_and_the_client(tmp_path, monkeypatch):
+async def test_a_valid_command_reaches_the_poll_loop_and_the_client(tmp_path, monkeypatch, caplog):
     client = FakeClient()
     sent = []
 
@@ -458,9 +462,12 @@ async def test_a_valid_command_reaches_the_poll_loop_and_the_client(tmp_path, mo
         await real_run(self)
 
     monkeypatch.setattr(FakeBridge, "run", run_and_drive)
-    assert await run_controller(tmp_path, monkeypatch, client, lambda b: client.writes) == 0
+    with caplog.at_level(logging.ERROR):
+        assert await run_controller(tmp_path, monkeypatch, client, lambda b: client.writes and b.offered_values) == 0
     assert client.writes == [("power", False)]
     assert sent == [[]]
+    assert FakeBridge.instances[0].offered_values == [{"power": False}]  # the read-back was published
+    assert "stopped with an error" not in caplog.text
 
 
 def test_a_full_queue_is_a_rejected_command():

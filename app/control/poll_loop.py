@@ -348,7 +348,11 @@ class PollLoop:
         copy taken before the await, so a config update received during the write (or made by a
         subscriber callback) is kept. Each result is published before the next write (P4.5).
         """
-        while self._command_queue:
+        # Only the commands queued now: later arrivals wait for the next drain, so a steady stream
+        # cannot hold back the next poll and the availability check.
+        pending = len(self._command_queue)
+        while self._command_queue and pending > 0:
+            pending -= 1
             # Between polls only until the next poll is due, recomputed before each write so an
             # interval change made during a write applies to the rest of the burst.
             if between_polls and self._monotonic() >= self._cycle_start + self._poll_interval_s:
