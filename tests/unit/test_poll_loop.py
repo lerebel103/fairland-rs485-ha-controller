@@ -726,3 +726,138 @@ class TestEnqueueCommands:
         assert len(poll_loop._command_queue) == 99
         poll_loop.enqueue_commands([("power", True)])  # exactly one free slot
         assert len(poll_loop._command_queue) == 100
+
+
+# ---- responsive-controls: commands wake the idle wait (L1.5 to L1.8) ----------------------------
+
+
+class Sleeper:
+    """A sleep_fn that records each duration and blocks until the test releases it."""
+
+    def __init__(self) -> None:
+        self.calls: list[float] = []
+        self._current: asyncio.Event | None = None
+
+    async def __call__(self, seconds: float) -> None:
+        self.calls.append(seconds)
+        self._current = asyncio.Event()
+        await self._current.wait()
+
+    def release(self) -> None:
+        assert self._current is not None
+        self._current.set()
+
+
+class Clock:
+    def __init__(self) -> None:
+        self.now = 100.0
+
+    def __call__(self) -> float:
+        return self.now
+
+
+async def until(predicate, tries: int = 500) -> None:
+    for _ in range(tries):
+        if predicate():
+            return
+        await asyncio.sleep(0.001)
+    raise AssertionError("condition not reached")
+
+
+async def started(config, client=None):
+    client = client or GatedClient()
+    sleeper, clock = Sleeper(), Clock()
+    loop = make_loop(client, config, sleep_fn=sleeper, monotonic=clock)
+    task = asyncio.create_task(loop.run())
+    return loop, client, sleeper, clock, task
+
+
+async def finish(loop, task):
+    await loop.stop()
+    await task
+
+
+class TestCommandsWakeTheWait:
+    async def test_a_command_during_the_wait_is_written_without_a_poll(self, config):
+        """L1.5"""
+        loop, client, sleeper, clock, task = await started(config)
+        await until(lambda: len(sleeper.calls) == 1)
+        sleeper.release()  # first interval ends: poll 1
+        await until(lambda: client.polls == 1 and len(sleeper.calls) == 2)
+        clock.now += 3.0
+        loop.enqueue_command("power_mode", 1)
+        await until(lambda: client.writes == [("power_mode", 1)])
+        assert client.polls == 1
+        await until(lambda: len(sleeper.calls) == 3)
+        assert sleeper.calls == [10.0, 10.0, pytest.approx(7.0)]  # the next poll keeps its schedule
+        assert loop.get_state().last_write.read_back == 1
+        await finish(loop, task)
+
+    async def test_a_command_before_the_first_poll_waits_for_it(self, config):
+        """L1.6"""
+        loop, client, sleeper, _, task = await started(config)
+        await until(lambda: len(sleeper.calls) == 1)
+        loop.enqueue_command("power", True)
+        await asyncio.sleep(0.01)
+        assert client.writes == [] and client.polls == 0
+        sleeper.release()
+        await until(lambda: client.writes == [("power", True)])
+        assert client.polls == 1
+        await finish(loop, task)
+
+    async def test_a_command_during_a_poll_is_written_when_it_ends(self, config):
+        """L1.7"""
+        client = GatedClient()
+        client.poll_gate = asyncio.Event()
+        loop, client, sleeper, _, task = await started(config, client)
+        await until(lambda: len(sleeper.calls) == 1)
+        sleeper.release()
+        await until(lambda: client.in_poll.is_set())
+        loop.enqueue_command("power_mode", 2)
+        assert client.writes == []
+        client.poll_gate.set()
+        await until(lambda: client.writes == [("power_mode", 2)])
+        await until(lambda: len(sleeper.calls) == 2)
+        assert sleeper.calls[1] == 10.0
+        await finish(loop, task)
+
+    async def test_without_commands_each_wait_is_the_interval(self, config):
+        """L1.8"""
+        loop, client, sleeper, _, task = await started(config)
+        for n in range(1, 4):
+            await until(lambda n=n: len(sleeper.calls) == n)
+            sleeper.release()
+        await until(lambda: client.polls == 3)
+        assert sleeper.calls[:3] == [10.0, 10.0, 10.0]
+        assert client.writes == []
+        await finish(loop, task)
+
+    async def test_a_plan_is_written_in_order_in_one_wake(self, config):
+        loop, client, sleeper, _, task = await started(config)
+        await until(lambda: len(sleeper.calls) == 1)
+        sleeper.release()
+        await until(lambda: len(sleeper.calls) == 2)
+        loop.enqueue_commands([("power", True), ("operating_mode", 1)])
+        await until(lambda: len(client.writes) == 2)
+        assert client.writes == [("power", True), ("operating_mode", 1)]
+        assert client.polls == 1
+        await finish(loop, task)
+
+    async def test_stop_during_a_command_wait_ends_the_loop(self, config):
+        loop, client, sleeper, _, task = await started(config)
+        await until(lambda: len(sleeper.calls) == 1)
+        sleeper.release()
+        await until(lambda: len(sleeper.calls) == 2)
+        await asyncio.wait_for(finish(loop, task), timeout=1)
+        assert client.polls == 1
+
+    async def test_a_wait_that_ran_out_polls_next(self, config):
+        loop, client, sleeper, clock, task = await started(config)
+        await until(lambda: len(sleeper.calls) == 1)
+        sleeper.release()
+        await until(lambda: len(sleeper.calls) == 2)
+        clock.now += 11.0  # the write happens after the interval would have ended
+        loop.enqueue_command("power_mode", 1)
+        await until(lambda: client.polls == 2)  # no further wait before the poll
+        assert len(sleeper.calls) == 2 or sleeper.calls[2] == 10.0
+        await finish(loop, task)

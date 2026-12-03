@@ -16,9 +16,9 @@ import json
 import logging
 import random
 import re
-from collections.abc import AsyncIterator, Awaitable, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable, Mapping
 from contextlib import AbstractAsyncContextManager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Protocol
 
 import aiomqtt
@@ -217,6 +217,7 @@ class HaBridge:
         self._will = Will(topics.app_availability(node), "offline", 1, True)
         self._commands = {topics.setting_command(node, key) for key in ("gateway_host", "gateway_port", INTERVAL)}
         self._slot: PollSnapshot | None = None
+        self._latest: PollSnapshot | None = None  # the newest offered pass, merged with later read-backs
         self._event = asyncio.Event()
         self._stop = asyncio.Event()
         self._closing = False
@@ -242,7 +243,23 @@ class HaBridge:
         if self._control_handler is not None:
             self._control_handler.observe(snapshot.values, self._link.online)
         self._diag = advance_diagnostics(self._diag, snapshot, len(unnamed))
+        self._latest = snapshot
         self._slot = snapshot
+        self._event.set()
+
+    def offer_values(self, values: Mapping[str, float | int | bool]) -> None:
+        """Publish values a write just read back, without counting a pass (spec K8).
+
+        Link, diagnostics and poll timing stay as the last pass left them (K8.3). Ignored until a
+        pass has been offered (K8.4).
+        """
+        if self._latest is None or not values:
+            return
+        merged = replace(self._latest, values={**self._latest.values, **values})
+        self._latest = merged
+        if self._control_handler is not None:
+            self._control_handler.observe(merged.values, self._link.online)
+        self._slot = merged
         self._event.set()
 
     async def shutdown(self) -> None:

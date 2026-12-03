@@ -203,6 +203,14 @@ def feed_bridge(bridge: Any, profile: BoardProfile, timed: TimedClient, throttle
         if write is not None and write is not old.last_write and write.result in ("mismatch", "failed"):
             # Key and result only, never the value; the state stays at what the next poll reads.
             write_log.warning(Keys.CONTROL_WRITE_FAILED, "write to %s ended %s", write.key, write.result)
+        if (
+            write is not None
+            and write is not old.last_write
+            and write.result in ("confirmed", "mismatch")
+            and write.read_back is not None
+        ):
+            # What the pump reports now, published without waiting for the next poll (spec K8).
+            bridge.offer_values(_decoded_values(profile, {write.key: write.read_back}))
         if new.poll_snapshot is not None and new.poll_snapshot is not old.poll_snapshot:
             bridge.offer(adapt_snapshot(profile, new.poll_snapshot, timed.last_poll_duration_s))
         elif new.poll_error_count > old.poll_error_count:

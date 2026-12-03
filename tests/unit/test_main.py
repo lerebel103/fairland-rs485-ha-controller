@@ -522,3 +522,69 @@ def test_a_confirmed_write_logs_nothing_above_info(caplog):
     with caplog.at_level(logging.INFO):
         callback(old, new)
     assert [r for r in caplog.records if r.levelno > logging.INFO] == []
+
+
+# ---- responsive-controls: feed_bridge hands the read-back to the bridge (K8) ----------------------
+
+
+class _ValuesBridge:
+    def __init__(self) -> None:
+        self.values: list[dict] = []
+
+    def offer(self, snapshot):
+        raise AssertionError("no snapshot expected")
+
+    def offer_values(self, values):
+        self.values.append(dict(values))
+
+
+def _write_states(result, read_back, key="power_mode", attempted=3):
+    from dataclasses import replace
+
+    from app.state import AppState, ConnectionState, ControlSettings, LastWrite
+
+    base = AppState(
+        poll_snapshot=None,
+        settings=ControlSettings(poll_interval_s=5, heating_target_c=28.0, cooling_target_c=24.0),
+        connection_state=ConnectionState.DISCONNECTED,
+        last_write=None,
+        updated_at=NOW,
+    )
+    return base, replace(base, last_write=LastWrite(key, attempted, result, NOW, read_back=read_back))
+
+
+def test_a_mismatch_publishes_what_the_pump_reports():
+    """K8.1, K8.5: turbo read back as smart shows smart."""
+    from app.main import feed_bridge
+
+    bridge = _ValuesBridge()
+    feed_bridge(bridge, M366, TimedClient(object()))(*_write_states("mismatch", 0))
+    assert bridge.values == [{"power_mode": 0}]
+
+
+def test_a_confirmed_setpoint_is_decoded():
+    from app.main import feed_bridge
+
+    bridge = _ValuesBridge()
+    feed_bridge(bridge, M366, TimedClient(object()))(*_write_states("confirmed", 116, "target_temp_heating", 28.0))
+    assert bridge.values == [{"target_temp_heating": 28.0}]
+
+
+def test_a_failed_write_publishes_nothing():
+    """K8.2"""
+    from app.main import feed_bridge
+
+    bridge = _ValuesBridge()
+    feed_bridge(bridge, M366, TimedClient(object()))(*_write_states("failed", None))
+    assert bridge.values == []
+
+
+def test_the_same_write_is_not_published_twice():
+    from app.main import feed_bridge
+
+    bridge = _ValuesBridge()
+    callback = feed_bridge(bridge, M366, TimedClient(object()))
+    old, new = _write_states("confirmed", 1)
+    callback(old, new)
+    callback(new, new)
+    assert bridge.values == [{"power_mode": 1}]

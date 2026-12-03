@@ -694,3 +694,72 @@ async def test_climate_is_discovered_published_and_commanded() -> None:
     await env.until(lambda: len(env.commands.calls) >= 2)
     assert env.commands.calls == [("operating_mode", 2), ("target_temp_heating", 30.0)]
     await env.stop()
+
+
+# ---- responsive-controls: read-back published straight away (K8) ---------------------------------
+
+
+def _diag_payloads(env: Env) -> dict[str, list[str]]:
+    names = ("failed_passes", "read_failures", "decode_errors", "poll_duration", "last_poll", "gateway_link")
+    return {n: [p for p, _, _ in env.mqtt.published(topics.diagnostic_state(NODE, n))] for n in names}
+
+
+async def test_a_read_back_publishes_the_control_state_without_a_poll() -> None:
+    """K8.1, K8.3"""
+    env = Env(with_controls=True)
+    env.start()
+    await env.online()
+    env.bridge.offer(snap(**STATE))
+    pm = topics.control_state(NODE, "power_mode")
+    await env.until(lambda: env.mqtt.published(pm))
+    diag_before = _diag_payloads(env)
+    avail_before = len(env.mqtt.published(PUMP_AVAIL))
+    env.bridge.offer_values({"power_mode": 1})
+    await env.until(lambda: len(env.mqtt.published(pm)) == 2)
+    assert env.mqtt.published(pm)[-1] == ("silence", 0, False)
+    assert env.mqtt.published(topics.control_state(NODE, "climate/preset"))[-1] == ("silence", 0, False)
+    diag_after = _diag_payloads(env)
+    assert {n: v[-1] for n, v in diag_after.items() if v} == {n: v[-1] for n, v in diag_before.items() if v}
+    assert len(env.mqtt.published(PUMP_AVAIL)) == avail_before
+    await env.stop()
+
+
+async def test_a_read_back_before_any_pass_is_ignored() -> None:
+    """K8.4"""
+    env = Env(with_controls=True)
+    env.start()
+    await env.online()
+    env.bridge.offer_values({"power_mode": 1})
+    await asyncio.sleep(0.01)
+    assert env.mqtt.published(topics.control_state(NODE, "power_mode")) == []
+    await env.stop()
+
+
+async def test_the_next_setpoint_is_routed_by_the_read_back_mode() -> None:
+    """K8.1: a temperature right after a mode change goes to the new mode's setpoint."""
+    env = Env(with_controls=True)
+    env.start()
+    await env.online()
+    env.bridge.offer(snap(**STATE))  # heating
+    await env.until(lambda: env.mqtt.published(topics.control_state(NODE, "climate/mode")))
+    env.bridge.offer_values({"operating_mode": 2})  # cooling confirmed
+    await env.until(lambda: env.mqtt.published(topics.control_state(NODE, "climate/mode"))[-1][0] == "cool")
+    env.mqtt.inject(topics.control_command(NODE, "climate/temperature"), "25")
+    await env.until(lambda: env.commands.calls)
+    assert env.commands.calls == [("target_temp_cooling", 25.0)]
+    await env.stop()
+
+
+async def test_a_later_pass_replaces_the_merged_values() -> None:
+    env = Env(with_controls=True)
+    env.start()
+    await env.online()
+    env.bridge.offer(snap(**STATE))
+    pm = topics.control_state(NODE, "power_mode")
+    await env.until(lambda: env.mqtt.published(pm))
+    env.bridge.offer_values({"power_mode": 1})
+    await env.until(lambda: len(env.mqtt.published(pm)) == 2)
+    env.bridge.offer(snap(**{**STATE, "power_mode": 0}))
+    await env.until(lambda: len(env.mqtt.published(pm)) == 3)
+    assert env.mqtt.published(pm)[-1] == ("smart", 0, False)
+    await env.stop()

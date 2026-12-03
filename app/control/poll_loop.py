@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import logging
+import time
 from collections import deque
 from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
@@ -57,6 +58,7 @@ class PollLoop:
         sleep_fn: Callable[[float], Awaitable[None]] | None = None,
         stop_timeout_s: float = 5.0,
         throttle: LogThrottle | None = None,
+        monotonic: Callable[[], float] = time.monotonic,
     ):
         """
         Initialize the poll loop.
@@ -80,6 +82,8 @@ class PollLoop:
         self._stop_timeout_s = stop_timeout_s
         self._shutdown = False
         self._wake = asyncio.Event()  # set by stop() to end the idle wait between polls
+        self._commands_ready = asyncio.Event()  # set by enqueue: ends the wait once a poll has completed (L1.5)
+        self._monotonic = monotonic
         self._run_task: asyncio.Task[None] | None = None
         self._subscribers: list[Callable[[AppState, AppState], None]] = []
 
@@ -105,7 +109,16 @@ class PollLoop:
         self._run_task = asyncio.current_task()
         try:
             while not self._shutdown:
-                await self._idle_wait()
+                # Wait the interval; queued commands are written in between, without a poll (L1.5).
+                deadline = self._monotonic() + self._poll_interval_s
+                remaining = self._poll_interval_s
+                while await self._idle_wait(remaining):
+                    await self._apply_commands()
+                    if self._shutdown:
+                        break
+                    remaining = max(0.0, deadline - self._monotonic())
+                    if remaining <= 0:
+                        break
 
                 # Recheck shutdown after sleep (P10.1)
                 if self._shutdown:
@@ -167,18 +180,33 @@ class PollLoop:
                 await task
             self._client.close()
 
-    async def _idle_wait(self) -> None:
-        """Wait one poll interval, or less if stop() wakes the loop."""
+    def _commands_may_wake(self) -> bool:
+        # Before the first poll there is no state to route commands from: they wait for it (L1.6).
+        return self._state.poll_snapshot is not None
+
+    async def _idle_wait(self, duration: float) -> bool:
+        """Wait `duration`, or less if stop() wakes the loop. True if queued commands ended the wait."""
         if self._wake.is_set():
-            return
-        sleep = asyncio.ensure_future(self._sleep_fn(self._poll_interval_s))
+            return False
+        self._commands_ready.clear()
+        if self._command_queue and self._commands_may_wake():
+            return True
+        sleep = asyncio.ensure_future(self._sleep_fn(duration))
         wake = asyncio.ensure_future(self._wake.wait())
+        waiters = {sleep, wake}
+        commands = None
+        if self._commands_may_wake():
+            commands = asyncio.ensure_future(self._commands_ready.wait())
+            waiters.add(commands)
         try:
-            await asyncio.wait({sleep, wake}, return_when=asyncio.FIRST_COMPLETED)
+            await asyncio.wait(waiters, return_when=asyncio.FIRST_COMPLETED)
         finally:
-            for pending in (sleep, wake):
+            for pending in waiters:
                 pending.cancel()
-            await asyncio.gather(sleep, wake, return_exceptions=True)
+            await asyncio.gather(*waiters, return_exceptions=True)
+        if self._wake.is_set() or (sleep.done() and not sleep.cancelled()):
+            return False
+        return commands is not None and bool(self._command_queue)
 
     def get_state(self) -> AppState:
         """Return a frozen copy of the current application state."""
@@ -198,6 +226,7 @@ class PollLoop:
         if len(self._command_queue) >= 100:
             raise QueueFullError("Command queue is full (100 entries)")
         self._command_queue.append(Command(key=key, value=value))
+        self._commands_ready.set()
 
     def enqueue_commands(self, commands: Sequence[tuple[str, int | float | bool]]) -> None:
         """
@@ -210,6 +239,8 @@ class PollLoop:
             raise QueueFullError("Command queue is full (100 entries)")
         for key, value in commands:
             self._command_queue.append(Command(key=key, value=value))
+        if commands:
+            self._commands_ready.set()
 
     def on_state_changed(self, callback: Callable[[AppState, AppState], None]) -> None:
         """
@@ -304,9 +335,10 @@ class PollLoop:
                     type(e).__name__,
                     safe_text(e),
                 )
-                key, status, failed = command.key, "failed", True
+                key, status, failed, read_back = command.key, "failed", True, None
             else:
                 key, status = result.key, result.status
+                read_back = result.read_back if status in ("confirmed", "mismatch") else None
                 logger.debug(f"Write {command.key}={command.value} -> {result.status}")
                 if result.status == "failed":
                     # Normal failure path: log at error level (P4.4)
@@ -325,7 +357,11 @@ class PollLoop:
             after = replace(
                 before,
                 last_write=LastWrite(
-                    key=key, attempted_value=command.value, result=status, timestamp=datetime.now(UTC)
+                    key=key,
+                    attempted_value=command.value,
+                    result=status,
+                    timestamp=datetime.now(UTC),
+                    read_back=read_back,
                 ),
                 write_error_count=before.write_error_count + (1 if failed else 0),
             )

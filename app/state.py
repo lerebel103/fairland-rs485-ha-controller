@@ -46,6 +46,7 @@ class LastWrite:
     attempted_value: int | bool
     result: str  # "confirmed" | "mismatch" | "failed" | "none"
     timestamp: datetime
+    read_back: int | None = None  # raw value the pump reported after the write (confirmed, mismatch)
 
 
 @dataclass(frozen=True, slots=True)
