@@ -23,7 +23,8 @@ SETTING_FIELDS: dict[str, dict[str, Any]] = {
     "poll_interval": {"mode": "box", "min": 1, "max": 30, "step": 1},
 }
 ORIGIN_NAME = "Fairland RS485 HA controller"
-MANUFACTURER = "Fairland"
+MANUFACTURER = "LeRebel103"  # who makes this software (the pump is built by Fairland; see the model)
+SUPPORT_URL = "https://github.com/lerebel103/fairland-rs485-ha-controller"
 DEVICE_NAME = "Pool heat pump"
 
 
@@ -148,6 +149,15 @@ def _control_payload(
     return p
 
 
+# Entities an earlier version published and this one does not: their retained discovery is cleared.
+RETIRED_ENTITIES: tuple[tuple[str, str], ...] = (("sensor", "diag_app_version"),)
+
+
+def retired_discovery_topics(node: str) -> list[str]:
+    """Discovery topics of entities no longer published, to be cleared (P9.5)."""
+    return [topics.discovery_topic(component, node, key) for component, key in RETIRED_ENTITIES]
+
+
 def superseded_discovery_topics(profile: BoardProfile, node: str) -> list[str]:
     """Discovery topics of the sensors a control replaces on this profile, to be cleared (P8.7)."""
     out = []
@@ -175,7 +185,7 @@ def build_discovery(
     profile: BoardProfile, node: str, version: str, interval_s: int, settings: SettingsPort
 ) -> list[tuple[str, dict[str, Any]]]:
     """Discovery `(topic, payload)` pairs for pump entities, diagnostics, settings and allowed controls of `profile`."""
-    origin = {"name": ORIGIN_NAME, "sw_version": version}
+    origin = {"name": ORIGIN_NAME, "sw_version": version, "support_url": SUPPORT_URL}
     device = _device(profile, node, version)
     entries = [
         (topics.discovery_topic(spec.component, node, spec.key), _payload(spec, node, interval_s, origin, device))

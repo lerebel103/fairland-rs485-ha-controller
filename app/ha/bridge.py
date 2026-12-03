@@ -29,6 +29,7 @@ from app.ha.discovery import (
     HOST_PATTERN,
     build_discovery,
     control_discovery_topics,
+    retired_discovery_topics,
     superseded_discovery_topics,
 )
 from app.ha.keys import Keys
@@ -229,7 +230,7 @@ class HaBridge:
         self._attempt = 0
         self._session: MqttSession | None = None
         self._link = PumpLink(0, False)
-        self._diag = Diagnostics(0, 0, 0, None, version, profile.key)
+        self._diag = Diagnostics(0, 0, 0, None, profile.key)
         self._cache_state: list[Message] = []
         self._cache_avail: Message | None = None
         self._published_state = False  # the first state message of this run has been logged
@@ -395,6 +396,8 @@ class HaBridge:
         if not self._controls:  # K1.1: remove what an earlier run with a writable profile left behind
             for topic in control_discovery_topics(self._profile, self._node):
                 await self._pub(session, topic, "", retain=True)
+        for topic in retired_discovery_topics(self._node):  # entities earlier versions published (P9.5)
+            await self._pub(session, topic, "", retain=True)
         for topic in superseded_discovery_topics(self._profile, self._node):  # P8.7: sensors a control replaced
             await self._pub(session, topic, "", retain=True)
 

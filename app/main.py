@@ -254,7 +254,7 @@ async def main_async(config_path: str) -> int:
         logger.error(f"Error: Invalid config - {e}")
         return 1
 
-    logger.info(f"Fairland RS485 HA controller {__version__} (config: {config_path})")
+    logger.info(f"Fairland RS485 HA controller version {__version__} (config: {config_path})")
 
     # Load board profile
     board_profile = get_profile(config.board_profile_key)

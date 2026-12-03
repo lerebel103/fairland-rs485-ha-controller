@@ -79,6 +79,8 @@ cp config.yaml.example config.yaml
 make up
 ```
 
+`make up` builds the image with the version from `git describe` (a release tag such as `v0.1.0`, or the commit after it) and starts it. The version is the first line of the log and the device's software version in Home Assistant. A plain `docker compose up --build` works too, but reports `dev`.
+
 ## Development
 
 ```bash

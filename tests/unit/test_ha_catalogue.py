@@ -191,7 +191,6 @@ def test_diagnostics() -> None:
         "diag_failed_passes",
         "diag_read_failures",
         "diag_decode_errors",
-        "diag_app_version",
         "diag_board",
         "diag_verification",
     }

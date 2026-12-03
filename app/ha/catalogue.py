@@ -251,7 +251,6 @@ def build_catalogue(profile: BoardProfile) -> tuple[EntitySpec, ...]:
         _extra("diag_failed_passes", "sensor", "Consecutive failed passes", state_class=_M, category=diag),
         _extra("diag_read_failures", "sensor", "Total read failures", state_class="total_increasing", category=diag),
         _extra("diag_decode_errors", "sensor", "Total decode errors", state_class="total_increasing", category=diag),
-        _extra("diag_app_version", "sensor", "App version", category=diag),
         _extra("diag_board", "sensor", "Board profile", category=diag),
         _extra(
             "diag_verification",

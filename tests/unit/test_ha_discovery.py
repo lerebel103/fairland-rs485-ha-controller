@@ -113,7 +113,7 @@ def test_pump_entities_list_both_topics_with_mode_all(entries):
 
 def test_diagnostics_list_only_app_topic(entries):
     diag = [s for s in build_catalogue(MWH366) if s.category == "diagnostic" and not s.pump]
-    assert len(diag) == 9
+    assert len(diag) == 8
     for spec in diag:
         p = entries[spec.key][1]
         assert p["availability"] == [{"topic": topics.app_availability(NODE)}]
@@ -207,8 +207,7 @@ def test_diagnostic_schemas(entries):
     assert entries["diag_failed_passes"][1]["state_class"] == "measurement"
     assert entries["diag_read_failures"][1]["state_class"] == "total_increasing"
     assert entries["diag_decode_errors"][1]["state_class"] == "total_increasing"
-    for key in ("diag_app_version", "diag_board"):
-        assert "device_class" not in entries[key][1]
+    assert "device_class" not in entries["diag_board"][1]
 
 
 def test_disabled_entities_flagged(entries):
@@ -407,3 +406,30 @@ def test_names_lose_their_board_codes():
     assert names["evaporator_coil_temp"] == "Outer coil temperature, evaporator"
     assert names["din1"] == "Digital input 1"
     assert names["out9"] == "Output 9"
+
+
+# ---- device identity (P9.1, P9.4, P9.5) -------------------------------------------------------
+
+
+def test_the_app_version_is_not_a_sensor_but_the_device_software_version(entries):
+    """P9.1, P9.4: the version shows on the device page, not as a diagnostic entity."""
+    assert "diag_app_version" not in entries
+    p = entries["inlet_temp"][1]
+    assert p["device"]["sw_version"] == VERSION
+    assert p["origin"]["sw_version"] == VERSION
+
+
+def test_the_device_and_origin_name_the_software_owner(entries):
+    """P9.4: LeRebel103 makes this software; the board model comes from the profile."""
+    p = entries["inlet_temp"][1]
+    assert p["device"]["manufacturer"] == "LeRebel103"
+    assert p["device"]["model"] == MWH366.name
+    assert p["origin"]["support_url"] == "https://github.com/lerebel103/fairland-rs485-ha-controller"
+
+
+def test_retired_entities_are_cleared():
+    """P9.5: the app version sensor an earlier version published."""
+    from app.ha.discovery import retired_discovery_topics
+
+    assert retired_discovery_topics(NODE) == [f"homeassistant/sensor/{NODE}_diag_app_version/config"]
+    assert not set(retired_discovery_topics(NODE)) & {t for t, _ in build(MWH366)}

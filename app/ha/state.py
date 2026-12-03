@@ -38,7 +38,6 @@ class Diagnostics:
     total_read_failures: int
     total_decode_errors: int
     last_success: datetime | None
-    app_version: str
     board: str
 
 
@@ -82,7 +81,6 @@ def _diagnostic_messages(
         return Message(topics.diagnostic_state(node, name), payload, False)
 
     out = [
-        msg("app_version", diag.app_version),
         msg("board", diag.board),
         msg("verification", label(profile.verification.value)),
     ]

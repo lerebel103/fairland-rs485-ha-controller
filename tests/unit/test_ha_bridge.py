@@ -23,7 +23,12 @@ from app.ha.bridge import (
     validate_broker,
 )
 from app.ha.controls import ControlHandler
-from app.ha.discovery import build_discovery, control_discovery_topics, superseded_discovery_topics
+from app.ha.discovery import (
+    build_discovery,
+    control_discovery_topics,
+    retired_discovery_topics,
+    superseded_discovery_topics,
+)
 from app.ha.ports import PollSnapshot
 from app.ha.settings import SettingsHandler
 from app.log_throttle import LogThrottle
@@ -116,7 +121,7 @@ async def env():
 def discovery_topics() -> list[str]:
     # Discovery, then the empty payloads that remove sensors a control replaced (P8.7)
     published = [t for t, _ in build_discovery(PROFILE, NODE, VERSION, 5, FakeSettings())]
-    return published + superseded_discovery_topics(PROFILE, NODE)
+    return published + retired_discovery_topics(NODE) + superseded_discovery_topics(PROFILE, NODE)
 
 
 async def test_startup_order_and_online_last(env: Env) -> None:
@@ -353,7 +358,8 @@ async def test_shutdown_publishes_offline_and_clears_no_discovery(env: Env) -> N
     await asyncio.wait_for(env.task, 1)
     assert env.mqtt.events[before:] == [("publish", AVAIL, "offline", 1, True)]
     cleared = {p[0] for p in env.mqtt.publishes if p[1] in ("", b"")}
-    assert cleared == set(superseded_discovery_topics(PROFILE, NODE))  # only the replaced sensors, at startup
+    # only the replaced and retired entities, at startup
+    assert cleared == set(superseded_discovery_topics(PROFILE, NODE)) | set(retired_discovery_topics(NODE))
     assert env.mqtt.disconnects == 1
     assert env.mqtt.connects == 1
 
@@ -666,8 +672,8 @@ async def test_a_writable_profile_discovers_controls_and_clears_only_replaced_se
     env.start()
     await env.online()
     published = [t for t, p, _, _ in env.mqtt.publishes if p == ""]
-    assert sorted(published) == sorted(superseded_discovery_topics(PROFILE, NODE))
-    assert len(published) == 6
+    assert sorted(published) == sorted(superseded_discovery_topics(PROFILE, NODE) + retired_discovery_topics(NODE))
+    assert len(published) == 7
     assert env.mqtt.published(f"homeassistant/switch/{NODE}_control_power/config")
 
 
@@ -794,7 +800,7 @@ async def test_an_unverified_profile_clears_no_sensor() -> None:
     env.start()
     await env.online()
     cleared = {t for t, p, _, _ in env.mqtt.publishes if p == ""}
-    assert cleared == set(control_discovery_topics(unverified, NODE))
+    assert cleared == set(control_discovery_topics(unverified, NODE)) | set(retired_discovery_topics(NODE))
     assert env.mqtt.published(f"homeassistant/sensor/{NODE}_power_mode/config")[0][0] != ""
     await env.stop()
 

@@ -41,7 +41,6 @@ DIAG = Diagnostics(
     total_read_failures=0,
     total_decode_errors=0,
     last_success=None,
-    app_version="0.0.0",
     board="mwh366",
 )
 
@@ -347,7 +346,7 @@ def test_diagnostic_counters_start_at_zero_and_timestamp_is_absent():
 
 def test_diagnostics_without_snapshot_are_version_board_verification_only():
     payloads = diag_payloads(MWH366, None, DIAG)
-    assert payloads == {"app_version": "0.0.0", "board": "mwh366", "verification": "Verified"}
+    assert payloads == {"board": "mwh366", "verification": "Verified"}
 
 
 def test_diagnostics_after_success_and_failures():
