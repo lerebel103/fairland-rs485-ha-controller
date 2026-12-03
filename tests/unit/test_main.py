@@ -588,3 +588,12 @@ def test_the_same_write_is_not_published_twice():
     callback(old, new)
     callback(new, new)
     assert bridge.values == [{"power_mode": 1}]
+
+
+def test_a_write_that_raised_publishes_nothing():
+    """Safety review of responsive-controls: a raised write is recorded as failed with no read-back."""
+    from app.main import feed_bridge
+
+    bridge = _ValuesBridge()
+    feed_bridge(bridge, M366, TimedClient(object()))(*_write_states("failed", None, "power", True))
+    assert bridge.values == []

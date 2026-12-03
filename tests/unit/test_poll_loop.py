@@ -856,8 +856,45 @@ class TestCommandsWakeTheWait:
         await until(lambda: len(sleeper.calls) == 1)
         sleeper.release()
         await until(lambda: len(sleeper.calls) == 2)
-        clock.now += 11.0  # the write happens after the interval would have ended
+        clock.now += 11.0  # the interval is already over when the command arrives
         loop.enqueue_command("power_mode", 1)
-        await until(lambda: client.polls == 2)  # no further wait before the poll
-        assert len(sleeper.calls) == 2 or sleeper.calls[2] == 10.0
+        # The second sleep was never released, so reaching poll 2 proves no further wait was needed.
+        await until(lambda: client.polls == 2)
+        await until(lambda: client.writes == [("power_mode", 1)])  # written after that poll
+        assert sleeper.calls[:2] == [10.0, 10.0]
         await finish(loop, task)
+
+
+class WritesAdvanceClock(GatedClient):
+    def __init__(self, clock, per_write):
+        super().__init__()
+        self._clock, self._per_write = clock, per_write
+        self.writes_at_poll: list[int] = []
+
+    async def poll(self):
+        self.writes_at_poll.append(len(self.writes))
+        return await super().poll()
+
+    async def write(self, key, value):
+        self._clock.now += self._per_write
+        return await super().write(key, value)
+
+
+async def test_a_burst_of_commands_does_not_push_the_next_poll_back(config):
+    """Safety review of responsive-controls: draining between polls stops when the next poll is due."""
+    clock = Clock()
+    client = WritesAdvanceClock(clock, per_write=0.3)
+    sleeper = Sleeper()
+    loop = make_loop(client, config, sleep_fn=sleeper, monotonic=clock)
+    task = asyncio.create_task(loop.run())
+    await until(lambda: len(sleeper.calls) == 1)
+    sleeper.release()
+    await until(lambda: client.polls == 1 and len(sleeper.calls) == 2)
+    loop.enqueue_commands([("power_mode", n % 4) for n in range(60)])  # 18 s of writes, 10 s interval
+    await until(lambda: client.polls == 2)
+    await until(lambda: len(client.writes) == 60)  # the rest follow that poll
+    written_before_poll = client.writes_at_poll[1]
+    assert 0 < written_before_poll < 60  # the poll was not held until the queue emptied
+    assert written_before_poll * 0.3 <= 10.0 + 0.3
+    await loop.stop()
+    await task

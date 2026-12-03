@@ -763,3 +763,19 @@ async def test_a_later_pass_replaces_the_merged_values() -> None:
     await env.until(lambda: len(env.mqtt.published(pm)) == 3)
     assert env.mqtt.published(pm)[-1] == ("smart", 0, False)
     await env.stop()
+
+
+async def test_a_read_back_does_not_change_whether_commands_are_accepted() -> None:
+    """K8.3: offer_values keeps the handler's online flag as the last pass left it."""
+    env = Env(with_controls=True)
+    env.start()
+    await env.online()
+    for _ in range(3):
+        env.bridge.offer(snap(ok=0, **STATE))  # three failed passes: pump offline
+    await env.until(lambda: env.mqtt.published(PUMP_AVAIL) and env.mqtt.published(PUMP_AVAIL)[-1][0] == "offline")
+    env.bridge.offer_values({"power_mode": 1})
+    env.mqtt.inject(topics.control_command(NODE, "power_mode"), "smart")
+    await env.until(lambda: len(env.mqtt.published(topics.control_state(NODE, "power_mode"))) >= 1)
+    await asyncio.sleep(0.01)
+    assert env.commands.calls == []  # still offline: rejected (K3.4)
+    await env.stop()

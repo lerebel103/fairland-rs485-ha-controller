@@ -27,4 +27,4 @@ Scenario numbers: `L` is `specs/poll-loop/spec.md`, `K` is `specs/mqtt-controls/
 
 ## 3. Docs and review
 
-- [ ] 3.1 Update `docs/architecture.md`, `docs/design-decisions.md` and `README.md`. Run `make check` and `npx -y @fission-ai/openspec@latest validate responsive-controls --strict`, then `safety-reviewer` once. Verify: both commands succeed.
+- [x] 3.1 Update `docs/architecture.md`, `docs/design-decisions.md` and `README.md`. Run `make check` and `npx -y @fission-ai/openspec@latest validate responsive-controls --strict`, then `safety-reviewer` once. Verify: both commands succeed.
