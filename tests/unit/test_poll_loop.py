@@ -898,3 +898,113 @@ async def test_a_burst_of_commands_does_not_push_the_next_poll_back(config):
     assert written_before_poll * 0.3 <= 10.0 + 0.3
     await loop.stop()
     await task
+
+
+# ---- start-to-start schedule (L5.1, L5.3, L5.4) ------------------------------------------------
+
+
+class SlowPollClient(GatedClient):
+    """A poll that takes `poll_s` seconds on the test clock."""
+
+    def __init__(self, clock, poll_s):
+        super().__init__()
+        self._clock = clock
+        self._durations = list(poll_s) if isinstance(poll_s, list) else None
+        self._poll_s = poll_s
+        self.poll_starts: list[float] = []
+
+    async def poll(self):
+        self.poll_starts.append(self._clock.now)
+        if self._durations is not None:
+            self._clock.now += self._durations.pop(0) if self._durations else 0.0
+        else:
+            self._clock.now += self._poll_s
+        return await super().poll()
+
+
+async def scheduled(config, poll_s, interval=10.0):
+    clock, sleeper = Clock(), Sleeper()
+    client = SlowPollClient(clock, poll_s)
+    loop = make_loop(client, with_interval(config, interval), sleep_fn=sleeper, monotonic=clock)
+    task = asyncio.create_task(loop.run())
+    return loop, client, sleeper, clock, task
+
+
+def release_and_advance(sleeper, clock):
+    clock.now += sleeper.calls[-1]
+    sleeper.release()
+
+
+class TestStartToStart:
+    async def test_the_poll_time_is_not_added_to_the_cycle(self, config):
+        """L5.4: a 1.5 s poll at a 10 s interval gives a poll every 10 s."""
+        loop, client, sleeper, clock, task = await started_scheduled(config, poll_s=1.5)
+        for n in range(1, 4):
+            await until(lambda n=n: len(sleeper.calls) == n)
+            release_and_advance(sleeper, clock)
+        await until(lambda: client.polls == 3)
+        assert sleeper.calls[:3] == [10.0, pytest.approx(8.5), pytest.approx(8.5)]
+        starts = client.poll_starts
+        assert [round(b - a, 6) for a, b in zip(starts, starts[1:], strict=False)] == [10.0, 10.0]
+        await finish(loop, task)
+
+    async def test_an_overrun_starts_the_next_poll_at_once_and_does_not_catch_up(self, config):
+        """L5.4: a 12 s poll at a 10 s interval: next poll at once, then back to the interval."""
+        loop, client, sleeper, clock, task = await started_scheduled(config, poll_s=[12.0, 0.0, 0.0])
+        await until(lambda: len(sleeper.calls) == 1)
+        release_and_advance(sleeper, clock)  # poll 1 takes 12 s
+        await until(lambda: client.polls == 2)  # poll 2 at once, no wait between them
+        first, second = client.poll_starts
+        assert second - first == pytest.approx(12.0)  # right after the 12 s poll
+        await until(lambda: len(sleeper.calls) == 2)
+        assert sleeper.calls[1] == pytest.approx(10.0)  # then one full interval after poll 2 started
+        await finish(loop, task)
+
+    async def test_a_shorter_interval_during_the_wait_applies_at_once(self, config):
+        """L5.3: 10 s to 5 s, 3 s into the wait: the poll is due 2 s later, not 7 s."""
+        loop, client, sleeper, clock, task = await started_scheduled(config, poll_s=0.0)
+        await until(lambda: len(sleeper.calls) == 1)
+        release_and_advance(sleeper, clock)
+        await until(lambda: client.polls == 1 and len(sleeper.calls) == 2)
+        clock.now += 3.0
+        loop._on_config_update(config, with_interval(config, 5.0))
+        await until(lambda: len(sleeper.calls) == 3)
+        assert sleeper.calls[2] == pytest.approx(2.0)
+        await finish(loop, task)
+
+    async def test_a_shorter_interval_already_due_polls_at_once(self, config):
+        loop, client, sleeper, clock, task = await started_scheduled(config, poll_s=0.0)
+        await until(lambda: len(sleeper.calls) == 1)
+        release_and_advance(sleeper, clock)
+        await until(lambda: client.polls == 1 and len(sleeper.calls) == 2)
+        clock.now += 6.0
+        loop._on_config_update(config, with_interval(config, 5.0))
+        await until(lambda: client.polls == 2)
+        first, second = client.poll_starts
+        assert second - first == pytest.approx(6.0)  # polled when the change arrived, not later
+        await until(lambda: len(sleeper.calls) == 3)
+        assert sleeper.calls[2] == pytest.approx(5.0)  # then the new interval from that poll
+        await finish(loop, task)
+
+    async def test_a_longer_interval_during_the_wait_extends_it(self, config):
+        loop, client, sleeper, clock, task = await started_scheduled(config, poll_s=0.0, interval=5.0)
+        await until(lambda: len(sleeper.calls) == 1)
+        release_and_advance(sleeper, clock)
+        await until(lambda: client.polls == 1 and len(sleeper.calls) == 2)
+        clock.now += 3.0
+        loop._on_config_update(config, with_interval(config, 10.0))
+        await until(lambda: len(sleeper.calls) == 3)
+        assert sleeper.calls[2] == pytest.approx(7.0)
+        await finish(loop, task)
+
+    async def test_an_unchanged_interval_does_not_interrupt_the_wait(self, config):
+        loop, client, sleeper, clock, task = await started_scheduled(config, poll_s=0.0)
+        await until(lambda: len(sleeper.calls) == 1)
+        loop._on_config_update(config, config)
+        await asyncio.sleep(0.01)
+        assert len(sleeper.calls) == 1 and client.polls == 0
+        await finish(loop, task)
+
+
+async def started_scheduled(config, poll_s, interval=10.0):
+    return await scheduled(config, poll_s, interval)

@@ -26,6 +26,9 @@ WRITE_RAISED = "write_raised"
 WRITE_FAILED = "write_failed"
 
 
+_TIMEOUT, _COMMANDS, _RESCHEDULE = "timeout", "commands", "reschedule"  # why an idle wait ended
+
+
 class QueueFullError(Exception):
     """Raised when the command queue is full."""
 
@@ -84,6 +87,8 @@ class PollLoop:
         self._wake = asyncio.Event()  # set by stop() to end the idle wait between polls
         self._commands_ready = asyncio.Event()  # set by enqueue: ends the wait once a poll has completed (L1.5)
         self._monotonic = monotonic
+        self._interval_changed = asyncio.Event()  # set by a config update: re-plan the current wait (L5.3)
+        self._cycle_start = 0.0  # monotonic time the current cycle is measured from
         self._run_task: asyncio.Task[None] | None = None
         self._subscribers: list[Callable[[AppState, AppState], None]] = []
 
@@ -108,25 +113,36 @@ class PollLoop:
         self._wake.clear()
         self._run_task = asyncio.current_task()
         try:
+            # Start-to-start schedule (L5): each poll is due one interval after the previous poll
+            # started, so the time a poll takes on the bus does not stretch the cycle. An overrun
+            # starts the next poll at once; missed slots are not caught up.
+            self._cycle_start = self._monotonic()
+            next_start = self._cycle_start + self._poll_interval_s
             while not self._shutdown:
-                # Wait the interval; queued commands are written in between, without a poll (L1.5).
-                deadline = self._monotonic() + self._poll_interval_s
-                remaining = self._poll_interval_s
-                while await self._idle_wait(remaining):
-                    await self._apply_commands(deadline)
-                    if self._shutdown:
+                # Wait for the next poll; queued commands are written in between, without a poll (L1.5).
+                while (remaining := next_start - self._monotonic()) > 0:
+                    woken = await self._idle_wait(remaining)
+                    if woken == _COMMANDS:
+                        await self._apply_commands(next_start)
+                    elif woken == _RESCHEDULE:  # the interval changed: due one new interval after the last start
+                        next_start = self._cycle_start + self._poll_interval_s
+                    else:
                         break
-                    remaining = max(0.0, deadline - self._monotonic())
-                    if remaining <= 0:
+                    if self._shutdown:
                         break
 
                 # Recheck shutdown after sleep (P10.1)
+                if self._shutdown:
+                    break
+                await asyncio.sleep(0)  # an overrun goes straight to the next poll: still let others run
                 if self._shutdown:
                     break
 
                 # Poll the pump. stop() does not cancel this: an active poll or write runs to the end
                 # (bounded by stop_timeout_s) so that a write accepted by the pump keeps its read-back.
                 old_state = self._state
+                self._cycle_start = self._monotonic()
+                next_start = self._cycle_start + self._poll_interval_s
                 try:
                     snapshot = await self._client.poll()
                 except Exception as e:
@@ -149,6 +165,9 @@ class PollLoop:
 
                 # Notify subscribers of state change
                 self._notify_subscribers(old_state, self._state)
+
+                # A change of interval during the poll counts from this poll's start (L5.1)
+                next_start = self._cycle_start + self._poll_interval_s
 
         except asyncio.CancelledError:
             logger.debug("Poll loop cancelled")
@@ -184,16 +203,19 @@ class PollLoop:
         # Before the first poll there is no state to route commands from: they wait for it (L1.6).
         return self._state.poll_snapshot is not None
 
-    async def _idle_wait(self, duration: float) -> bool:
-        """Wait `duration`, or less if stop() wakes the loop. True if queued commands ended the wait."""
+    async def _idle_wait(self, duration: float) -> str:
+        """Wait `duration`. Returns why it ended: the time ran out or stop() (`_TIMEOUT`), queued
+        commands (`_COMMANDS`), or a changed poll interval (`_RESCHEDULE`)."""
         if self._wake.is_set():
-            return False
+            return _TIMEOUT
         self._commands_ready.clear()
+        self._interval_changed.clear()
         if self._command_queue and self._commands_may_wake():
-            return True
+            return _COMMANDS
         sleep = asyncio.ensure_future(self._sleep_fn(duration))
         wake = asyncio.ensure_future(self._wake.wait())
-        waiters = {sleep, wake}
+        rescheduled = asyncio.ensure_future(self._interval_changed.wait())
+        waiters = {sleep, wake, rescheduled}
         commands = None
         if self._commands_may_wake():
             commands = asyncio.ensure_future(self._commands_ready.wait())
@@ -205,8 +227,12 @@ class PollLoop:
                 pending.cancel()
             await asyncio.gather(*waiters, return_exceptions=True)
         if self._wake.is_set() or (sleep.done() and not sleep.cancelled()):
-            return False
-        return commands is not None and bool(self._command_queue)
+            return _TIMEOUT
+        if commands is not None and self._command_queue:
+            return _COMMANDS
+        if self._interval_changed.is_set():
+            return _RESCHEDULE
+        return _TIMEOUT
 
     def get_state(self) -> AppState:
         """Return a frozen copy of the current application state."""
@@ -393,7 +419,9 @@ class PollLoop:
             new_config: New config
         """
         self._config = new_config
-        self._poll_interval_s = new_config.control.poll_interval_s
+        if new_config.control.poll_interval_s != self._poll_interval_s:
+            self._poll_interval_s = new_config.control.poll_interval_s
+            self._interval_changed.set()
 
         # Atomically refresh the frozen state's ControlSettings (P8.2)
         self._state = replace(
