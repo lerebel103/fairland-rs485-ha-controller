@@ -45,4 +45,4 @@ Read only `design.md`, the delta specs, this file and the files listed in the de
 ## 10. Documentation and close
 
 - [x] 10.1 Update `docs/domain-conventions.md` (control topics, no retain, state from read-back), `docs/architecture.md`, `docs/design-decisions.md` (double gating, climate mapping), `docs/roadmap.md` (007 done), `README.md` (the controls and climate entity, that state follows the pump, and that turbo needs water flow). Verify: `make check`.
-- [ ] 10.2 Run `make check` and `npx -y @fission-ai/openspec@latest validate mqtt-controls --strict`. Then run `code-reviewer` and `safety-reviewer` once each. Verify: both commands succeed.
+- [x] 10.2 Run `make check` and `npx -y @fission-ai/openspec@latest validate mqtt-controls --strict`. Then run `code-reviewer` and `safety-reviewer` once each. Verify: both commands succeed.
