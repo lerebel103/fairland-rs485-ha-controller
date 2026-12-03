@@ -6,7 +6,7 @@ import contextlib
 import logging
 import signal
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -130,9 +130,9 @@ class PollLoopCommands:
     def __init__(self, poll_loop: PollLoop) -> None:
         self._poll_loop = poll_loop
 
-    def enqueue(self, key: str, value: bool | int | float) -> None:
+    def enqueue_all(self, commands: Sequence[tuple[str, bool | int | float]]) -> None:
         try:
-            self._poll_loop.enqueue_command(key, value)
+            self._poll_loop.enqueue_commands(commands)
         except QueueFullError as exc:
             raise ha_ports.CommandRejectedError(str(exc)) from exc
 

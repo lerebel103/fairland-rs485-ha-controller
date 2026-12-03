@@ -11,7 +11,7 @@ Change 006 publishes read-only state through `app/ha/`. The poll loop already qu
 ## Decisions
 
 - **Gate twice.** Discovery omits a control unless `profile.may_write(key)`; the command handler checks it again per message. The client's own check remains the last line. Alternative: rely on the client only; rejected because an unverified profile would still show dead controls.
-- **A port, not an import.** `app/ha/ports.py` gains `CommandPort.enqueue(key, value)`. `app/main.py` implements it over `PollLoop.enqueue_command`, mapping `QueueFullError` to the port's `CommandRejectedError`. `app/ha/` keeps importing no codec, client or `write_*` (spec P10).
+- **A port, not an import.** `app/ha/ports.py` gains `CommandPort.enqueue_all(commands)`, atomic: a plan is queued whole or not at all. `app/main.py` implements it over `PollLoop.enqueue_commands`, mapping `QueueFullError` to the port's `CommandRejectedError`. `app/ha/` keeps importing no codec, client or `write_*` (spec P10).
 - **Values are decoded, not raw.** The handler passes `True`/`False`, the raw integer of a named option (from `profile.value_names`), or a float in degrees C. The client's `codec.encode` does scaling and range checking; the handler pre-validates against the register's min, max and step so rejected input never reaches the queue.
 - **Read-back is the state.** No state message follows a command. The next poll publishes the value; a failed or mismatched write therefore leaves Home Assistant showing the pump's real value.
 - **Controls are not retained and not availability-independent.** They list both availability topics (pump entities), carry no `retain` on commands, and ignore retained command messages (as S5 does for settings).
@@ -46,7 +46,7 @@ Read-only references: `app/modbus/model.py` (`BoardProfile.may_write`, `Register
 class CommandRejectedError(Exception): ...   # queue full or refused
 
 class CommandPort(Protocol):
-    def enqueue(self, key: str, value: bool | int | float) -> None: ...  # raises CommandRejectedError
+    def enqueue_all(self, commands: Sequence[tuple[str, bool | int | float]]) -> None: ...  # raises CommandRejectedError
 
 @dataclass(frozen=True, slots=True)
 class ControlSpec:

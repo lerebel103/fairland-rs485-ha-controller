@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 from typing import Protocol
@@ -44,6 +44,6 @@ class CommandRejectedError(Exception):
 
 
 class CommandPort(Protocol):
-    def enqueue(self, key: str, value: bool | int | float) -> None:
-        """Queue one write for the poll loop. Raise `CommandRejectedError` if it is not queued."""
+    def enqueue_all(self, commands: Sequence[tuple[str, bool | int | float]]) -> None:
+        """Queue writes, in order, for the poll loop, all or none. Raise `CommandRejectedError` if not queued."""
         ...

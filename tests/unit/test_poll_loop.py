@@ -694,3 +694,35 @@ class TestThrottledFailureLogs:
             await loop.stop()
             await task
         assert [r for r in caplog.records if "Poll failed" in r.getMessage()].__len__() == 1
+
+    async def test_repeated_write_failures_and_exceptions_log_once_per_window(self, config, caplog):
+        client = AsyncMock(spec=ModbusClient)
+        client.poll.return_value = make_snapshot()
+        client.write.side_effect = [
+            WriteResult(key="power", status=WriteStatus.FAILED, written=1, reason="gateway_error")
+            if i % 2
+            else RuntimeError("bus down")
+            for i in range(50)
+        ]
+        loop = make_loop(client, config)
+        for _ in range(50):
+            loop.enqueue_command("power", True)
+        with caplog.at_level(logging.WARNING, logger="app.control.poll_loop"):
+            task = asyncio.create_task(loop.run())
+            while client.write.await_count < 50:
+                await asyncio.sleep(0.001)
+            await loop.stop()
+            await task
+        errors = [r for r in caplog.records if r.levelno >= logging.ERROR]
+        assert len(errors) == 2, "one per failure kind"
+
+
+class TestEnqueueCommands:
+    def test_the_whole_plan_is_admitted_or_nothing_is(self, poll_loop):
+        for i in range(99):
+            poll_loop.enqueue_command("register", i % 2)
+        with pytest.raises(QueueFullError):
+            poll_loop.enqueue_commands([("power", True), ("operating_mode", 2)])
+        assert len(poll_loop._command_queue) == 99
+        poll_loop.enqueue_commands([("power", True)])  # exactly one free slot
+        assert len(poll_loop._command_queue) == 100

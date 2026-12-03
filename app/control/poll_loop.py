@@ -6,7 +6,7 @@ import asyncio
 import contextlib
 import logging
 from collections import deque
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Sequence
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
 
@@ -21,6 +21,8 @@ logger = logging.getLogger(__name__)
 # Constant keys for the recurring failure paths (spec L3, L4, L5)
 POLL_BLOCKS_FAILED = "poll_blocks_failed"
 POLL_RAISED = "poll_raised"
+WRITE_RAISED = "write_raised"
+WRITE_FAILED = "write_failed"
 
 
 class QueueFullError(Exception):
@@ -197,6 +199,18 @@ class PollLoop:
             raise QueueFullError("Command queue is full (100 entries)")
         self._command_queue.append(Command(key=key, value=value))
 
+    def enqueue_commands(self, commands: Sequence[tuple[str, int | float | bool]]) -> None:
+        """
+        Enqueue several commands all-or-nothing.
+
+        Raises:
+            QueueFullError: If they do not all fit; nothing is queued then.
+        """
+        if len(self._command_queue) + len(commands) > 100:
+            raise QueueFullError("Command queue is full (100 entries)")
+        for key, value in commands:
+            self._command_queue.append(Command(key=key, value=value))
+
     def on_state_changed(self, callback: Callable[[AppState, AppState], None]) -> None:
         """
         Register a callback to be invoked when state changes.
@@ -282,16 +296,27 @@ class PollLoop:
                 result = await self._client.write(command.key, command.value)
             except Exception as e:
                 # Exception path: log at error level with diagnostics (P4.4)
-                logger.error(f"Write {command.key}={command.value} raised exception: {type(e).__name__}: {e}")
+                self._throttle.error(
+                    WRITE_RAISED,
+                    "Write %s=%s raised exception: %s: %s",
+                    command.key,
+                    command.value,
+                    type(e).__name__,
+                    safe_text(e),
+                )
                 key, status, failed = command.key, "failed", True
             else:
                 key, status = result.key, result.status
                 logger.debug(f"Write {command.key}={command.value} -> {result.status}")
                 if result.status == "failed":
                     # Normal failure path: log at error level (P4.4)
-                    logger.error(
-                        f"Write {command.key}={command.value} failed: {result.status} "
-                        f"(exception_code={result.exception_code})"
+                    self._throttle.error(
+                        WRITE_FAILED,
+                        "Write %s=%s failed: %s (exception_code=%s)",
+                        command.key,
+                        command.value,
+                        result.status,
+                        result.exception_code,
                     )
                     failed = True
 

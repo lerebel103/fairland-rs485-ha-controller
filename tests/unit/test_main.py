@@ -469,11 +469,11 @@ def test_a_full_queue_is_a_rejected_command():
     from app.main import PollLoopCommands
 
     class Full:
-        def enqueue_command(self, key, value):
+        def enqueue_commands(self, commands):
             raise QueueFullError("full")
 
     with pytest.raises(CommandRejectedError):
-        PollLoopCommands(Full()).enqueue("power", True)
+        PollLoopCommands(Full()).enqueue_all([("power", True)])
 
 
 def _states(result):

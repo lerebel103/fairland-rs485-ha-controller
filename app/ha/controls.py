@@ -142,8 +142,8 @@ class ControlHandler:
         return tuple(sorted(self._by_topic))
 
     def observe(self, values: Mapping[str, float | int | bool], online: bool) -> None:
-        """Remember the latest value of each key and whether the pump answers."""
-        self._values.update(values)
+        """Remember the values of the latest pass (not older ones) and whether the pump answers."""
+        self._values = dict(values)
         self._online = online
 
     def _echo(self, spec: ControlSpec) -> list[Message]:
@@ -175,8 +175,7 @@ class ControlHandler:
             )
             return self._echo(spec)
         try:
-            for key, value in writes:
-                self._commands.enqueue(key, value)
+            self._commands.enqueue_all(writes)
         except CommandRejectedError:
             self._throttle.warning(Keys.CONTROL_QUEUE_FULL, "command queue is full; %s command dropped", spec.key)
             return self._echo(spec)

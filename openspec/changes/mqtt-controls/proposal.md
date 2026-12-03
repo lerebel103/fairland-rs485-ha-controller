@@ -9,7 +9,7 @@ Home Assistant can read the pump (change 006) but not control it. This change le
 - New `app/ha/controls.py`: control entities derived from the selected profile's intended allowlist, command validation, and hand-off to the poll loop's command queue.
 - Control entities are published only when `profile.may_write` is true for their key: a `switch` for `power`, `select` entities for `operating_mode` and `power_mode`, a `number` per setpoint, and one `climate` entity (hvac mode, current and target temperature, preset from `power_mode`) when every key it needs is allowed. On the verified `mwh366` that is all of them.
 - State of every control comes from the next poll (read-back), never from the command. A rejected or failed command changes nothing.
-- A command port (`CommandPort.enqueue`) replaces the "no pump control" rule of the bridge. `app/ha/` still imports no codec, client or `write_*`.
+- A command port (`CommandPort.enqueue_all`) replaces the "no pump control" rule of the bridge. `app/ha/` still imports no codec, client or `write_*`.
 - The poll loop accepts decimal command values (setpoints are in degrees C).
 
 ## Capabilities

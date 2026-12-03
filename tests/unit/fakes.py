@@ -190,10 +190,10 @@ class FakeCommands:
         self.calls: list[tuple[str, bool | int | float]] = []
         self.reject = reject
 
-    def enqueue(self, key: str, value: bool | int | float) -> None:
+    def enqueue_all(self, commands) -> None:
         if self.reject:
             raise CommandRejectedError("queue full")
-        self.calls.append((key, value))
+        self.calls.extend(commands)
 
 
 class FakeGateway:

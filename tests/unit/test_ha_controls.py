@@ -440,3 +440,14 @@ def test_climate_spec_carries_presets_and_the_widest_range() -> None:
     spec = _by_key(build_controls(MWH366))["climate"]
     assert spec.options == ("smart", "silence", "super_silence", "turbo")
     assert (spec.minimum, spec.maximum, spec.step, spec.unit) == (12.0, 40.0, 1.0, "°C")
+
+
+def test_a_value_missing_from_the_latest_pass_is_forgotten() -> None:
+    commands = FakeCommands()
+    handler = ControlHandler(MWH366, NODE, commands)
+    handler.observe({"power": True, "operating_mode": 2}, True)
+    handler.observe({"fan_speed": 1}, True)  # a later pass without power or mode
+    climate(handler, "temperature", "26")
+    assert commands.calls == []  # the mode is unknown, so no setpoint write
+    climate(handler, "mode", "cool")
+    assert commands.calls == [("power", True), ("operating_mode", 2)]  # power unknown, so power goes first
