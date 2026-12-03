@@ -302,6 +302,20 @@ def test_a_neighbour_left_changed_after_restore_is_a_manual_action():
     assert exit_status(run) == EXIT_NOT_RESTORED
 
 
+def test_a_failed_restore_still_reports_a_neighbour_left_changed():
+    def after(p, t, a, v):
+        if (t, a) == (H, 0):
+            p.image[(H, 2)] = 120
+
+    pump, clock = pump_for(after_write=after, refuse=lambda t, a, v: 3 if (t, a, v) == (H, 0, 0) else None)
+    run = go(pump, clock, keys=("operating_mode",))
+    restore = by_key(run, "operating_mode").restore
+    assert restore is not None and not restore.confirmed
+    assert [(e.name, e.before, e.after) for e in restore.left_changed] == [("target_temp_auto", 112, 120)]
+    assert ManualAction("target_temp_auto", H, 2, 112, 120) in run.manual_actions
+    assert exit_status(run) == EXIT_NOT_RESTORED
+
+
 def test_rtu_reads_after_a_timeout_cannot_confirm():
     # Requests: 0 read, 1 write 1, 2 read (timeout), 3 read settled, ...
     pump, clock = pump_for(fail_at={2: "no_reply"})
@@ -475,6 +489,38 @@ def test_an_interrupt_stops_test_writes_and_restores():
     assert pump.image[(H, 1)] == 0
     assert run.end is RunEnd.INTERRUPTED
     assert exit_status(run) == EXIT_INTERRUPTED
+
+
+def test_a_stop_during_the_bus_gap_sends_no_test_write():
+    pump, clock = pump_for()
+    calls = []
+
+    def stop():
+        calls.append(1)
+        return len(calls) >= 3  # begin, before the sweep write, then the recheck after the gap
+
+    run = go(pump, clock, keys=("power_mode",), should_stop=stop)
+    assert pump.writes() == []
+    assert run.end is RunEnd.INTERRUPTED
+    assert exit_status(run) == EXIT_INTERRUPTED
+
+
+@pytest.mark.parametrize(("lost_at", "restore_writes"), [(10, 2), (11, 1)])
+def test_a_drop_during_the_restore_reconnects_and_reads_before_writing_again(lost_at, restore_writes):
+    # Requests: 0 read, 1..9 the sweep, 10 the restore write, 11 its read-back.
+    pump, clock = pump_for(fail_at={lost_at: "lost"})
+
+    async def reopen():
+        pump.connected = True
+        return link_for(pump, clock, keys=("power_mode",))
+
+    run = go(pump, clock, keys=("power_mode",), reopen=reopen)
+    assert run.reconnected
+    restore = by_key(run, "power_mode").restore
+    assert restore is not None and restore.confirmed
+    assert pump.image[(H, 1)] == 0
+    # The write lost before it was applied is sent again once (2 attempts); one lost only in its read-back is not.
+    assert [w for w in pump.writes() if w == ("write_register", 1, 0)] == [("write_register", 1, 0)] * restore_writes
 
 
 def test_a_lost_connection_reconnects_once_and_restores():
