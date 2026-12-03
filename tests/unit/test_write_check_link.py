@@ -291,3 +291,37 @@ def test_module_calls_only_reads_and_single_writes():
     assert not {a for a in attributes if a.startswith("write_") and a not in allowed}
     assert "write_coils" not in strings | attributes
     assert "write_registers" not in strings | attributes
+
+
+def test_a_malformed_read_reply_is_recorded_and_raised():
+    """Review finding 4: the classify_reply handler."""
+    link, client, clock = make([ack()])  # a write-style reply to a read: no registers
+    with pytest.raises(AttributeError):
+        run(link.read_block(HOLD))
+    assert link.requests[-1]["outcome"] == "failed"
+    assert QUIET_AFTER_FAILURE_S in clock.sleeps
+
+
+class _OddWriteReply(FakeWritableClient):
+    async def write_register(self, address, value, *, device_id):
+        await self._call("write_register", address, 1, device_id, value)
+        return object()  # no isError
+
+
+def test_a_malformed_write_reply_is_recorded_and_raised():
+    """Review finding 4: the reply.isError() handler."""
+    clock = FakeClock()
+    client = _OddWriteReply(clock, [ack()])
+    link = WriteCheckLink(
+        client,
+        unit_id=1,
+        read_blocks=frozenset({HOLD}),
+        write_targets={(H, 1): frozenset({0, 1, 2, 3})},
+        min_gap_s=0.06,
+        sleep=clock.sleep,
+        monotonic=clock.monotonic,
+    )
+    with pytest.raises(AttributeError):
+        run(link.write(H, 1, 2))
+    assert link.requests[-1]["outcome"] == "failed"
+    assert QUIET_AFTER_FAILURE_S in clock.sleeps
