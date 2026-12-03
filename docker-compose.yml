@@ -1,11 +1,10 @@
 services:
   fairland-rs485-ha-controller:
-    build:
-      context: .
-      args:
-        VERSION: ${VERSION:-dev}  # `make up` passes `git describe`, so the log and Home Assistant show it
-    image: fairland-rs485-ha-controller:latest
-    pull_policy: never
+    # The image CI publishes to Docker Hub (.github/workflows/build.yml):
+    # https://hub.docker.com/r/lerebel103/fairland-rs485-ha-controller
+    # `latest` is the newest release; pin one (for example :0.1.0) to stay on it.
+    image: lerebel103/fairland-rs485-ha-controller:latest
+    pull_policy: always
     container_name: fairland-rs485-ha-controller
     restart: unless-stopped
 
@@ -25,3 +24,10 @@ services:
       options:
         max-size: "10m"
         max-file: "3"
+
+    healthcheck:
+      test: ["CMD", "python", "-c", "import sys; sys.exit(0)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 10s

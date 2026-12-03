@@ -15,9 +15,10 @@ help:
 	@echo "  format      - Format code with ruff"
 	@echo "  modbus-map  - Re-render the tables in docs/boards/*.md from the board profiles"
 	@echo "  worktree    - Create a worktree and branch: make worktree name=<topic> [type=feature|fix|spec|chore] [base=<branch>]"
-	@echo "  build       - Build Docker image"
+	@echo "  build       - Build a local Docker image $(IMAGE_NAME):$(IMAGE_TAG) (docker compose pulls the published one)"
 	@echo "  build-multi - Build and push multi-architecture Docker images (amd64, arm64)"
-	@echo "  up/start    - Start the application with docker compose"
+	@echo "  push        - Build and push multi-architecture images to Docker Hub ($(DOCKER_USER)/$(IMAGE_NAME)); CI normally does this"
+	@echo "  up/start    - Pull the published image and start it with docker compose"
 	@echo "  down/stop   - Stop the application with docker compose"
 	@echo "  logs        - View application logs"
 	@echo "  clean       - Remove Docker images and containers"
@@ -75,13 +76,24 @@ build-multi:
 		--push \
 		.
 
+.PHONY: push
+push:
+	docker buildx create --name multiarch --use --bootstrap 2>/dev/null || docker buildx use multiarch
+	docker buildx build \
+		--platform linux/amd64,linux/arm64 \
+		--tag $(DOCKER_USER)/$(IMAGE_NAME):$(IMAGE_TAG) \
+		--tag $(DOCKER_USER)/$(IMAGE_NAME):$(VERSION) \
+		--build-arg VERSION=$(VERSION) \
+		--push \
+		.
+
 .PHONY: up start
 up start:
 	@if [ ! -f config.yaml ]; then \
 		echo "Error: config.yaml not found. Copy config.yaml.example to config.yaml and edit it."; \
 		exit 1; \
 	fi
-	VERSION=$(VERSION) docker compose up -d --build
+	docker compose up -d
 
 .PHONY: down stop
 down stop:

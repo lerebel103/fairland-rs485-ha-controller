@@ -96,7 +96,7 @@ The client SHALL reconnect by itself after a lost connection, with exponential b
 
 #### Scenario: 4.6
 - **WHEN** the `mwh298` profile with a verified copy is used
-- **THEN** only coil 0 and holding 0 to 4 SHALL be writable; with a verified `mwh366` copy only coil 0 and `power_mode`. Service parameters, `unit_id`, forced defrost and factory reset SHALL be refused for both.
+- **THEN** only coil 0 and holding 0 to 4 SHALL be writable, and the same for the shipped (verified) `mwh366` profile. Service parameters, `unit_id`, forced defrost and factory reset SHALL be refused for both.
 
 ### Requirement: Transport options (C5)
 The client SHALL support Modbus TCP and RTU-over-TCP framing and the board's unit id.
