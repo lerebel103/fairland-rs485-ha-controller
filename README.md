@@ -1,5 +1,7 @@
 # Fairland RS485 HA Controller
 
+[![Docker Hub](https://img.shields.io/docker/v/lerebel103/fairland-rs485-ha-controller?sort=semver&label=Docker%20Hub)](https://hub.docker.com/r/lerebel103/fairland-rs485-ha-controller) [![Release](https://img.shields.io/github/v/release/lerebel103/fairland-rs485-ha-controller)](https://github.com/lerebel103/fairland-rs485-ha-controller/releases)
+
 A local bridge between Fairland-built pool heat pumps and Home Assistant. It reads and controls the pump over the RS485 Modbus port on its control board and publishes it to Home Assistant through MQTT discovery. No cloud and no Tuya account.
 
 **Status: scaffold.** The register map, tooling and spec process are in place. The controller itself is not implemented yet; see the [roadmap](docs/roadmap.md).
@@ -37,7 +39,7 @@ Opening the unit exposes mains voltage and may affect the warranty.
 
 ## Verifying your heat pump
 
-No board map has been checked against a TiLAB AXCR21V yet. A read-only probe reads every block once and prints the raw and decoded values so you can compare them with the pump's display. It never writes to the pump.
+The `mwh366` map is verified on the reference unit, a TiLAB AXCR21V (reads and writes, 2026-12-03; see [docs/boards/mwh366.md](docs/boards/mwh366.md#verification-on-the-axcr21v)). For another unit, a read-only probe reads every block once and prints the raw and decoded values so you can compare them with the pump's display. It never writes to the pump.
 
 Before you run it, unplug the stock WiFi module, stop the controller container and make sure no other client is connected to the gateway. The probe asks you to confirm this (`--yes` skips the prompt).
 
@@ -68,10 +70,10 @@ uv run python -m app.modbus.write_check <host> --output write-check.json
 `--keys power_mode,power` narrows the run. Exit status 0 means every value was confirmed and everything restored; 1 means everything was restored but something was not confirmed; 3 means a register could not be confirmed as restored, and the report starts with what to set back by hand.
 
 ## Home Assistant
-Not yet checked against a real pump or Home Assistant. The device appears through MQTT discovery. Its Configuration section on the device page has three settings: gateway host, gateway port and poll interval (1 to 30 s, default 5 s). They are text boxes. Changing the host or port reconnects the gateway. Broker settings stay in `config.yaml`. Sensors are read-only. On a verified board profile (`mwh366` is) the device also has controls: a power switch, selects for operating mode and power mode, a number for each of the three setpoints, and a climate entity with hvac modes off, auto, heat and cool, a target temperature and the four power modes as presets. The controls show what the pump reports, not what was commanded. A change is written straight away and the value the pump reads back shows within about a second (up to a few seconds if a poll is running), and a setting the pump refuses simply snaps back. Turbo is not taken by the pump without water flow, and the entity then keeps showing the real power mode. A board profile that is not verified gets no controls. The device page shows inlet, outlet and ambient temperature, compressor current and estimated power, running, defrosting and the fault entities as sensors. The other readings (refrigerant temperatures, compressor speed and frequencies, fan speed, expansion valve, PFC and supply voltage, setpoint limits, DIN/OUT) are under Diagnostic. Power, modes and setpoints appear only as controls. Entities whose meaning is not yet verified are disabled by default; enable them on the device page.
+Running against the reference unit and Home Assistant since 2026-12-03. The device appears through MQTT discovery. Its Configuration section on the device page has three settings: gateway host, gateway port and poll interval (1 to 30 s, default 5 s). They are text boxes. Changing the host or port reconnects the gateway. Broker settings stay in `config.yaml`. Sensors are read-only. On a verified board profile (`mwh366` is) the device also has controls: a power switch, selects for operating mode and power mode, a number for each of the three setpoints, and a climate entity with hvac modes off, auto, heat and cool, a target temperature and the four power modes as presets. The controls show what the pump reports, not what was commanded. A change is written straight away and the value the pump reads back shows within about a second (up to a few seconds if a poll is running), and a setting the pump refuses simply snaps back. Turbo is not taken by the pump without water flow, and the entity then keeps showing the real power mode. A board profile that is not verified gets no controls. The device page shows inlet, outlet and ambient temperature, compressor current and estimated power, running, defrosting and the fault entities as sensors. The other readings (refrigerant temperatures, compressor speed and frequencies, fan speed, expansion valve, PFC and supply voltage, setpoint limits, DIN/OUT) are under Diagnostic. Power, modes and setpoints appear only as controls. Entities whose meaning is not yet verified are disabled by default; enable them on the device page.
 ## Quick start
 
-Not usable yet. Once the controller is implemented:
+Needs Docker and an MQTT broker (Home Assistant's Mosquitto add-on works):
 
 ```bash
 cp config.yaml.example config.yaml
@@ -79,7 +81,11 @@ cp config.yaml.example config.yaml
 make up
 ```
 
-`make up` builds the image with the version from `git describe` (a release tag such as `v0.1.0`, or the commit after it) and starts it. The version is the first line of the log and the device's software version in Home Assistant. A plain `docker compose up --build` works too, but reports `dev`.
+`make up` (or `docker compose up -d`) pulls the published image [`lerebel103/fairland-rs485-ha-controller`](https://hub.docker.com/r/lerebel103/fairland-rs485-ha-controller) and starts it. `latest` is the newest release; pin one by changing the tag in `docker-compose.yml`, for example `:0.1.0`. The version is the first line of the log and the device's software version in Home Assistant.
+
+## Releases
+
+Versions are `vX.Y.Z` tags on `main`, listed on the [releases page](https://github.com/lerebel103/fairland-rs485-ha-controller/releases). A release is a `chore(release): vX.Y.Z` PR that sets the version in `app/version.py`, `pyproject.toml` and `uv.lock`. Once it is merged, `main` is tagged `vX.Y.Z`. The tag publishes the Docker image as `X.Y.Z`, `X.Y` and `latest` (`.github/workflows/build.yml`) and creates the GitHub release with the changes since the previous tag (`.github/workflows/release.yml`). Pushes to `main` and PRs also publish images tagged with the branch or PR and the commit, for testing before a release. The steps are in `.claude/skills/release/SKILL.md`.
 
 ## Development
 

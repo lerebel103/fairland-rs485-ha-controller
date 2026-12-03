@@ -57,14 +57,14 @@ The system SHALL permit a write only to a register on the intended allowlist of 
 
 #### Scenario: 3.3
 - **WHEN** the shipped profiles are loaded
-- **THEN** both SHALL be marked unverified.
+- **THEN** `mwh366` SHALL be marked verified (reference unit TiLAB AXCR21V, 2026-12-03) and `mwh298` SHALL be marked unverified.
 
 #### Scenario: 3.4
 - **WHEN** a value is encoded for a writable register
 - **THEN** a value outside the register's raw range, off its raw step or finer than its resolution SHALL raise a value error.
 
 ### Requirement: MWH366 profile (B4)
-The `mwh366` profile SHALL describe the MWH366 / MWH367 / MWH381 family from its vendor protocol header and from the MWH298 register map, which the reference unit was observed to serve.
+The `mwh366` profile SHALL describe the MWH366 / MWH367 / MWH381 family from its vendor protocol header and from the MWH298 register map, which the reference unit was observed to serve and to take writes on.
 
 #### Scenario: 4.1
 - **WHEN** the `mwh366` profile is loaded
@@ -80,7 +80,7 @@ The `mwh366` profile SHALL describe the MWH366 / MWH367 / MWH381 family from its
 
 #### Scenario: 4.4
 - **WHEN** the `mwh366` profile is loaded
-- **THEN** its intended allowlist SHALL be exactly `power` and `power_mode`, and holding register 200 (slave number), compulsory defrost and restore factory values SHALL NOT be on it.
+- **THEN** its intended allowlist SHALL be exactly `power`, `operating_mode`, `power_mode`, `target_temp_auto`, `target_temp_heating` and `target_temp_cooling`, and holding register 200 (slave number), compulsory defrost, restore factory values and every service parameter SHALL NOT be on it.
 
 #### Scenario: 4.5
 - **WHEN** the `mwh366` profile is loaded

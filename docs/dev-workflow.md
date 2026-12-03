@@ -53,3 +53,4 @@ See `docs/ways-of-working.md`. OpenSpec commands: `openspec list`, `openspec val
 - `ci.yml`: lint, map doc check and tests on every push and PR.
 - `build.yml`: multi-arch Docker image, pushed for `main`, PRs and `v*` tags. Needs the `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` repository secrets.
 - `release.yml`: a `v*` tag creates the GitHub release. See `.claude/skills/release/SKILL.md`.
+- Images are built by CI only and published to [Docker Hub](https://hub.docker.com/r/lerebel103/fairland-rs485-ha-controller). `docker-compose.yml` pulls `lerebel103/fairland-rs485-ha-controller:latest` (`pull_policy: always`), as the reference project does. `make build` makes a local image for experiments, and `make push` publishes by hand if CI is unavailable.

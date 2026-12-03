@@ -123,16 +123,15 @@ Every numeric sensor SHALL declare its unit, `state_class` and, where Home Assis
 - **THEN** it SHALL be a decimal number in the unit declared, rounded to the register's resolution, with no unit text.
 
 ### Requirement: Enumerated states (P6)
-
-States with a defined set of values SHALL be `enum` sensors whose options come from the selected board profile, never free-form text.
+States with a defined set of values SHALL be `enum` sensors whose options come from the selected board profile, never free-form text. Every option and entity name SHALL read as plain text in Home Assistant, because MQTT entities' options and names are shown exactly as published.
 
 #### Scenario: 6.1
 - **WHEN** the operating mode, power mode and active fault sensors are discovered
-- **THEN** each SHALL declare `device_class: enum` and an `options` list built from the selected board profile's value names and, for faults, `none` plus the profile's fault codes exactly as displayed (for example `E3`).
+- **THEN** each SHALL declare `device_class: enum` and an `options` list built from the selected board profile's value names and, for faults, `No fault` plus the profile's fault codes exactly as displayed (for example `E3`).
 
 #### Scenario: 6.2
 - **WHEN** a mode value is published
-- **THEN** the payload SHALL be exactly one of the declared options, a lowercase snake_case slug of the profile's value name (for example `super_silence`).
+- **THEN** the payload SHALL be exactly one of the declared options: the profile's value name with its first letter capitalised and no underscores (for example `Super silence`).
 
 #### Scenario: 6.3
 - **WHEN** a raw value has no name in the profile
@@ -144,16 +143,23 @@ States with a defined set of values SHALL be `enum` sensors whose options come f
 
 #### Scenario: 6.5
 - **WHEN** no fault bit is set
-- **THEN** the fault sensor SHALL show `none` and the fault description sensor SHALL show `No fault`.
+- **THEN** the fault sensor and the fault description sensor SHALL both show `No fault` (`None` would read as unknown in Home Assistant).
 
 #### Scenario: 6.6
 - **WHEN** at least one fault bit is set
 - **THEN** a binary sensor with `device_class: problem` SHALL be `ON`, otherwise `OFF`.
 
 #### Scenario: 6.7
-
 - **WHEN** one or more fault bits are set
 - **THEN** the fault description sensor SHALL show the profile's short name (one or two words, for example `no flow`) of every active fault, lowest address first, joined with `, `. The text SHALL NOT exceed 255 characters, Home Assistant's state limit: when the full list is longer it SHALL show as many whole names as fit followed by `, +N more`, and the attributes topic SHALL still list every active fault.
+
+#### Scenario: 6.8
+- **WHEN** any entity is discovered
+- **THEN** its name SHALL contain no register or board codes such as `(AIN1)`, `DIN1` or `OUT1`, and no underscores; the profile verification sensor's options SHALL be `Verified` and `Unverified`.
+
+#### Scenario: 6.9
+- **WHEN** the climate entity is discovered
+- **THEN** its hvac modes SHALL stay Home Assistant's own values (`off`, `auto`, `heat`, `cool`), which Home Assistant translates, and its preset modes SHALL be the same labels as the power-mode options.
 
 ### Requirement: Binary sensors (P7)
 
@@ -168,8 +174,7 @@ Two-state values SHALL be binary sensors with `ON` and `OFF` payloads.
 - **THEN** the payload SHALL be exactly `ON` or `OFF`.
 
 ### Requirement: Entity set (P8)
-
-The app SHALL expose every register the board profile defines as readable and confirmed, and SHALL hide unconfirmed ones by default.
+The app SHALL expose every register the board profile defines as readable and confirmed, and SHALL hide unconfirmed ones by default. Only the entities a user watches day to day SHALL be standard; everything else SHALL be a diagnostic, and no sensor SHALL repeat a control.
 
 #### Scenario: 8.1
 - **WHEN** the entities are built from the `mwh366` profile
@@ -177,11 +182,11 @@ The app SHALL expose every register the board profile defines as readable and co
 
 #### Scenario: 8.2
 - **WHEN** the entities are built
-- **THEN** the three target temperatures SHALL be read-only sensors, and no pump entity SHALL define a `command_topic`.
+- **THEN** no pump sensor SHALL define a `command_topic`, and the three target temperatures, operating mode, power mode and power SHALL be read-only sensors only when the profile has no control for them.
 
 #### Scenario: 8.3
 - **WHEN** a register's evidence is `community` or the register is a DIN or OUT bit
-- **THEN** its entity SHALL set `enabled_by_default: false`.
+- **THEN** its entity SHALL set `enabled_by_default: false`, except the standard sensors of Scenario 8.6, which SHALL always be enabled.
 
 #### Scenario: 8.4
 - **WHEN** a register has `zero_means_unsupported` and reads 0
@@ -191,13 +196,20 @@ The app SHALL expose every register the board profile defines as readable and co
 - **WHEN** the board profile is changed
 - **THEN** the entity set SHALL change with it and SHALL be derived from the profile, with no register key written twice in the entity catalogue.
 
-### Requirement: Diagnostic entities (P9)
+#### Scenario: 8.6
+- **WHEN** the entities are built
+- **THEN** exactly these pump entities SHALL have no entity category: inlet, outlet and ambient temperature, compressor current, estimated compressor power, running, defrosting, fault, fault description and fault active, plus the duplicates of Scenario 8.7 when they are kept. Every other register entity SHALL have `entity_category: diagnostic`.
 
+#### Scenario: 8.7
+- **WHEN** the profile allows a write to `power`, `operating_mode`, `power_mode` or a setpoint (so a control exists for it)
+- **THEN** the sensor or binary sensor for that register SHALL NOT be built, and its retained discovery topic SHALL be cleared with an empty payload whenever discovery is published.
+
+### Requirement: Diagnostic entities (P9)
 The app SHALL publish its own health as entities with `entity_category: diagnostic`.
 
 #### Scenario: 9.1
 - **WHEN** diagnostics are discovered
-- **THEN** they SHALL include: gateway link (`binary_sensor`, `device_class: connectivity`), last successful poll (`sensor`, `device_class: timestamp`), poll duration (`device_class: duration`, unit `s`, `state_class: measurement`), consecutive failed passes (`state_class: measurement`), total read failures and total decode errors (`state_class: total_increasing`), app version, board profile key, and profile verification status (`enum`: `verified`, `unverified`).
+- **THEN** they SHALL include: gateway link (`binary_sensor`, `device_class: connectivity`), last successful poll (`sensor`, `device_class: timestamp`), poll duration (`device_class: duration`, unit `s`, `state_class: measurement`), consecutive failed passes (`state_class: measurement`), total read failures and total decode errors (`state_class: total_increasing`), board profile key, and profile verification status (`enum`: `Verified`, `Unverified`). The app version SHALL NOT be a separate entity; it is the device's software version (Scenario 9.4).
 
 #### Scenario: 9.2
 - **WHEN** a poll pass completes
@@ -209,19 +221,22 @@ The app SHALL publish its own health as entities with `entity_category: diagnost
 
 #### Scenario: 9.4
 - **WHEN** the device block is built
-- **THEN** its model SHALL carry the board profile's label and its software version the app version, and no pump firmware or model value SHALL be invented.
+- **THEN** its manufacturer SHALL be `LeRebel103`, the author of this software; its model SHALL carry the board profile's label and its software version the app version; and no pump firmware or model value SHALL be invented. The `origin` block SHALL name the app, its version and the project's support URL.
+
+#### Scenario: 9.5
+- **WHEN** discovery is published
+- **THEN** the retained discovery of an entity an earlier version published and this one does not (the app version sensor) SHALL be cleared with an empty payload.
 
 ### Requirement: No pump control (P10)
-
-This capability SHALL be incapable of writing to the pump.
+This capability SHALL NOT send Modbus requests itself. The only path to the pump SHALL be `CommandPort.enqueue_all`, which feeds the poll loop's queue and the client's allowlist and verification checks.
 
 #### Scenario: 10.1
-- **WHEN** any message arrives on any topic the app subscribes to
-- **THEN** no Modbus request SHALL result, whatever the payload.
+- **WHEN** any message arrives on a topic the app subscribes to, and the command port is a fake that records its calls
+- **THEN** no Modbus request SHALL result, and the only recorded calls SHALL be `enqueue_all` of keys that `profile.may_write` accepts, with a value that passed validation.
 
 #### Scenario: 10.2
 - **WHEN** the module's imports are inspected
-- **THEN** it SHALL NOT import the Modbus encode or write functions.
+- **THEN** it SHALL NOT import the Modbus codec's encode or write functions, `pymodbus`, or the client.
 
 ### Requirement: Publishing failures (P11)
 

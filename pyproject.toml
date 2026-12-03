@@ -1,6 +1,6 @@
 [project]
 name = "fairland-rs485-ha-controller"
-version = "0.0.1"
+version = "0.1.0"
 description = "Local Modbus TCP to MQTT bridge that exposes Fairland-built pool heat pumps to Home Assistant"
 requires-python = ">=3.14"
 dependencies = [
