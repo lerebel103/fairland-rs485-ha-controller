@@ -1114,3 +1114,48 @@ class TestStartToStartReview:
         assert sleeper.calls[1] == pytest.approx(10.0)
         assert client.writes == []
         await finish(loop, task)
+
+
+class TestReviewRoundTwo:
+    """PR review: poll notification order and an interval change during a raising poll."""
+
+    async def test_a_poll_is_published_once_before_its_queued_writes(self, config):
+        """Each write's read-back must come after the poll snapshot, never be replaced by it."""
+        client = GatedClient()
+        loop = make_loop(client, config)
+        events: list[tuple[str, object]] = []
+
+        def on_change(old, new):
+            if new.poll_snapshot is not old.poll_snapshot:
+                events.append(("poll", None))
+            if new.last_write is not old.last_write:
+                events.append(("write", new.last_write.key))
+
+        loop.on_state_changed(on_change)
+        loop.enqueue_command("power_mode", 1)
+        loop.enqueue_command("power", True)
+        task = asyncio.create_task(loop.run())
+        await until(lambda: client.polls >= 1 and len(client.writes) == 2)
+        await asyncio.sleep(0.01)
+        await finish(loop, task)
+        assert [e[0] for e in events] == ["poll", "write", "write"]
+
+    async def test_an_interval_change_during_a_raising_poll_is_not_lost(self, config):
+        class RaisingChange(SlowPollClient):
+            async def poll(self):
+                self.polls += 1
+                self.poll_starts.append(self._clock.now)
+                if self.polls == 1:
+                    loop._on_config_update(config, with_interval(config, 5.0))
+                    raise RuntimeError("bus error")
+                return self.snapshot
+
+        clock, sleeper = Clock(), Sleeper()
+        client = RaisingChange(clock, 0.0)
+        loop = make_loop(client, with_interval(config, 10.0), sleep_fn=sleeper, monotonic=clock)
+        task = asyncio.create_task(loop.run())
+        await until(lambda: len(sleeper.calls) == 1)
+        release_and_advance(sleeper, clock)
+        await until(lambda: len(sleeper.calls) == 2)
+        assert sleeper.calls[1] == pytest.approx(5.0)
+        await finish(loop, task)

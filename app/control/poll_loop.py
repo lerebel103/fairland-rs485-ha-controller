@@ -152,6 +152,8 @@ class PollLoop:
                     )
                     self._state = replace(self._state, poll_error_count=self._state.poll_error_count + 1)
                     self._notify_subscribers(old_state, self._state)
+                    # A change of interval during the failed poll counts from its start (L5.1)
+                    next_start = self._cycle_start + self._poll_interval_s
                     continue
 
                 self._throttle.clear(POLL_RAISED)
@@ -160,12 +162,11 @@ class PollLoop:
                 # config update received during the poll is kept
                 self._state = self._update_state_from_poll(self._state, snapshot)
 
-                # Apply any queued commands
+                # Notify subscribers of the poll once, before its queued writes, so a write's read-back
+                # is not replaced by the older snapshot (K8)
+                self._notify_subscribers(old_state, self._state)
                 if self._command_queue:
                     await self._apply_commands()
-
-                # Notify subscribers of state change
-                self._notify_subscribers(old_state, self._state)
 
                 # A change of interval during the poll counts from this poll's start (L5.1)
                 next_start = self._cycle_start + self._poll_interval_s
