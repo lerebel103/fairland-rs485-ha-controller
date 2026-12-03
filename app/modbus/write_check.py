@@ -402,6 +402,7 @@ class _Runner:
             # written at most once (W4.1, W4.4), so a value other than the original is a manual action.
             if not await self._reconnect():
                 return self._manual(register, original, None, self._reconnect_failure)
+            await self.sleep(self.settle_s)  # the write may still be applied late; give it the settle time
             back = await self.link.read_block(spec)
             return self._after_reconnect_read(register, spec, offset, original, baseline, w, back)
         last = back.values[offset] if back.outcome is Outcome.OK and back.values is not None else None

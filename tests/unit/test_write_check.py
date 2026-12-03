@@ -541,6 +541,50 @@ def test_a_drop_after_the_restore_was_applied_is_confirmed_by_the_re_read():
     assert exit_status(run) == EXIT_OK  # every value confirmed and the register restored
 
 
+def test_the_re_read_after_a_reconnect_waits_the_settle_time():
+    """PR #15 review: a restore applied late is not reported as a manual action."""
+    pump, clock = pump_for(fail_at={11: "lost"})
+    at_reopen: list[int] = []
+
+    async def reopen():
+        at_reopen.append(len(clock.sleeps))
+        pump.connected = True
+        return link_for(pump, clock, keys=("power_mode",))
+
+    run = go(pump, clock, keys=("power_mode",), reopen=reopen)
+    assert 5 in clock.sleeps[at_reopen[0] :]
+    assert by_key(run, "power_mode").restore.confirmed
+
+
+def test_a_timed_out_restore_is_a_manual_action_with_no_second_write():
+    """PR #15 review: no reply to the restore write is not a drop, so no reconnect and no second write."""
+    pump, clock = pump_for(fail_at={10: "no_reply"})
+    opened: list[int] = []
+
+    async def reopen():
+        opened.append(1)
+        return link_for(pump, clock, keys=("power_mode",))
+
+    run = go(pump, clock, keys=("power_mode",), reopen=reopen)
+    assert opened == []
+    assert [w for w in pump.writes() if w == ("write_register", 1, 0)] == [("write_register", 1, 0)]
+    assert run.manual_actions == (ManualAction("power_mode", H, 1, 0, 3),)
+    assert exit_status(run) == EXIT_NOT_RESTORED
+
+
+def test_a_failed_reconnect_during_the_restore_is_a_manual_action():
+    """PR #15 review: the drop path with a reconnect that fails."""
+    pump, clock = pump_for(fail_at={11: "lost"})
+
+    async def reopen():
+        raise ConnectionError("no")
+
+    run = go(pump, clock, keys=("power_mode",), reopen=reopen)
+    assert run.manual_actions == (ManualAction("power_mode", H, 1, 0, None),)
+    assert [w for w in pump.writes() if w == ("write_register", 1, 0)] == [("write_register", 1, 0)]
+    assert exit_status(run) == EXIT_NOT_RESTORED
+
+
 def test_a_refused_restore_with_a_lost_read_back_is_not_written_again():
     """Review finding 2: a refusal is an answer, not a drop: no reconnect, no second write."""
     pump, clock = pump_for(fail_at={11: "lost"}, refuse=lambda t, a, v: 4 if (t, a, v) == (H, 1, 0) else None)
