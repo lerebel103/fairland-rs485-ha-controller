@@ -1,5 +1,7 @@
 """Tests for the board registry and the two shipped profiles (B1, B3.3, B4, B5)."""
 
+from dataclasses import replace
+
 import pytest
 from hypothesis import given
 from hypothesis import strategies as st
@@ -33,13 +35,25 @@ def test_unknown_board_names_the_known_boards():
     assert "unknown board 'nope'; known boards: mwh366, mwh298" in str(excinfo.value)
 
 
-def test_both_profiles_ship_unverified():
-    assert all(p.verification is Verification.UNVERIFIED for p in PROFILES.values())
+def test_only_mwh366_ships_verified():
+    """B3.3: verified on the AXCR21V on 2026-12-03 (change verify-mwh366)."""
+    assert {k: p.verification for k, p in PROFILES.items()} == {
+        "mwh366": Verification.VERIFIED,
+        "mwh298": Verification.UNVERIFIED,
+    }
 
 
-@pytest.mark.parametrize("profile", PROFILES.values(), ids=list(PROFILES))
+@pytest.mark.parametrize(
+    "profile",
+    [PROFILES["mwh298"], replace(PROFILES["mwh366"], verification=Verification.UNVERIFIED)],
+    ids=["mwh298", "mwh366-unverified"],
+)
 def test_no_register_is_writable_while_unverified(profile):
     assert [r.key for r in profile.registers if profile.may_write(r.key)] == []
+
+
+def test_verified_mwh366_writes_exactly_its_allowlist():
+    assert {r.key for r in M366.registers if M366.may_write(r.key)} == M366.intended_writable_keys
 
 
 @pytest.mark.parametrize("profile", PROFILES.values(), ids=list(PROFILES))
@@ -80,7 +94,14 @@ def test_mwh366_power_mode_uses_the_mwh298_names():
 
 def test_mwh366_intended_allowlist_is_pinned():
     """Widening this set needs an approved spec; see docs/modbus-map.md (Write policy)."""
-    assert M366.intended_writable_keys == {"power", "power_mode"}
+    assert M366.intended_writable_keys == {
+        "power",
+        "operating_mode",
+        "power_mode",
+        "target_temp_auto",
+        "target_temp_heating",
+        "target_temp_cooling",
+    }
     for key in ("unit_id", "forced_defrost", "factory_reset"):
         assert M366.register(key).device_writable
         assert key not in M366.intended_writable_keys
@@ -123,10 +144,15 @@ def test_mwh366_faults_are_the_mwh298_faults():
     assert M366.faults[51].code == "E3"  # seen on the reference unit's display and at DI 51
 
 
-def test_mwh366_does_not_inherit_the_mwh298_allowlist():
-    for key in ("operating_mode", "target_temp_auto", "target_temp_heating", "target_temp_cooling"):
-        assert M366.register(key).device_writable
-        assert not M366.register(key).app_writable
+def test_mwh366_has_the_mwh298_allowlist():
+    """B4.4: confirmed by the write check on the AXCR21V (2026-12-03)."""
+    assert M366.intended_writable_keys == M298.intended_writable_keys
+
+
+@pytest.mark.parametrize("key", ["forced_defrost", "factory_reset", "pump_mode", "eev_superheat_heating", "unit_id"])
+def test_mwh366_service_points_are_never_writable(key):
+    assert M366.register(key).device_writable
+    assert not M366.may_write(key)
 
 
 def test_mwh366_defines_no_text_or_raw_fields():
