@@ -452,7 +452,10 @@ def test_close_closes_the_socket():
 # ---- writes (C4) ------------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("profile", [M366, M298], ids=["mwh366", "mwh298"])
+U366 = replace(M366, verification=Verification.UNVERIFIED)
+
+
+@pytest.mark.parametrize("profile", [U366, M298], ids=["mwh366-unverified", "mwh298"])
 @pytest.mark.parametrize(("key", "value"), [("power", True), ("power_mode", 1)])
 async def test_unverified_profiles_refuse_every_write_before_any_io(profile, key, value):
     """C4.1"""
@@ -462,7 +465,7 @@ async def test_unverified_profiles_refuse_every_write_before_any_io(profile, key
     assert rig.fake.calls == [] and rig.connects == 0
 
 
-@pytest.mark.parametrize("key", ["unit_id", "forced_defrost", "factory_reset", "pump_mode", "operating_mode"])
+@pytest.mark.parametrize("key", ["unit_id", "forced_defrost", "factory_reset", "pump_mode", "eev_superheat_heating"])
 async def test_a_key_off_the_allowlist_is_refused_even_when_verified(key):
     """C4.1, C4.6 (mwh366)"""
     rig = make_rig(V366)
@@ -549,7 +552,10 @@ async def test_after_a_write_timeout_on_rtu_the_next_write_reopens_the_stream():
             V298,
             {"power", "operating_mode", "power_mode", "target_temp_auto", "target_temp_heating", "target_temp_cooling"},
         ),
-        (V366, {"power", "power_mode"}),
+        (
+            V366,
+            {"power", "operating_mode", "power_mode", "target_temp_auto", "target_temp_heating", "target_temp_cooling"},
+        ),
     ],
     ids=["mwh298", "mwh366"],
 )

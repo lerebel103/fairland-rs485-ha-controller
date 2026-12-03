@@ -10,8 +10,9 @@ P10.2: an AST scan of `app/ha/`. Allowed from `app.modbus`:
   Codec, Evidence, Verification), or any name inside an `if TYPE_CHECKING:` block;
 Forbidden everywhere in `app/ha/`:
 - any `pymodbus` import, any other `app.modbus` module (codec, readonly_link, ...),
-- the names `encode` and `WRITE_FUNCTION_CODE` (import, name or attribute use),
-  `<...>.codec.encode`, and any call to a function or method named `write_*`.
+- the names `encode`, `to_raw` and `WRITE_FUNCTION_CODE` (import, name or attribute use),
+  `<...>.codec.encode`, `<...>.codec.to_raw`, the write-check modules,
+  and any call to a function or method named `write_*`.
 A plain `str.encode()` is not Modbus and is not flagged.
 """
 
@@ -154,7 +155,7 @@ def test_strict_gateway_records_other_use() -> None:
 # --- P10.2: imports and use, by AST ------------------------------------------------------------
 
 PURE_TYPES = {"Register", "BoardProfile", "Fault", "Table", "Codec", "Evidence", "Verification"}
-FORBIDDEN_NAMES = {"encode", "WRITE_FUNCTION_CODE"}
+FORBIDDEN_NAMES = {"encode", "to_raw", "WRITE_FUNCTION_CODE"}
 
 
 def _is_type_checking(test: ast.expr) -> bool:
@@ -194,11 +195,11 @@ def _violations(tree: ast.Module) -> list[str]:
         elif isinstance(node, ast.Attribute):
             if node.attr == "WRITE_FUNCTION_CODE":
                 found.append(f"{line}: attribute {node.attr}")
-            if node.attr == "encode":
+            if node.attr in {"encode", "to_raw"}:
                 owner = node.value
                 owner_name = owner.id if isinstance(owner, ast.Name) else getattr(owner, "attr", "")
                 if owner_name in {"codec", "model", "modbus"}:
-                    found.append(f"{line}: {owner_name}.encode")
+                    found.append(f"{line}: {owner_name}.{node.attr}")
             if node.attr.startswith("write_"):
                 found.append(f"{line}: attribute {node.attr}")
         elif isinstance(node, ast.Call):
@@ -234,6 +235,10 @@ def test_app_ha_imports_nothing_that_writes(path: Path) -> None:
         "client.write_coil(0, True)",
         "write_register(1)",
         "from app.modbus.readonly_link import ReadonlyLink",
+        "from app.modbus.codec import to_raw",
+        "from app.modbus import codec\ncodec.to_raw(r, 1)",
+        "from app.modbus.write_check_link import WriteCheckLink",
+        "import app.modbus.write_check",
     ],
 )
 def test_scanner_flags_forbidden_code(source: str) -> None:
@@ -250,3 +255,34 @@ def test_scanner_flags_forbidden_code(source: str) -> None:
 )
 def test_scanner_allows_pure_types(source: str) -> None:
     assert _violations(ast.parse(source)) == []
+
+
+# ---- The write-check program stays isolated (change write-check) --------------------------
+
+APP = APP_HA.parent
+WRITE_CHECK_MODULES = {"write_check.py", "write_check_link.py", "write_check_report.py"}
+
+
+def _imported_modules(tree: ast.Module) -> set[str]:
+    found: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            found |= {a.name for a in node.names}
+        elif isinstance(node, ast.ImportFrom):
+            found.add(node.module or "")
+            found |= {f"{node.module}.{a.name}" for a in node.names}
+    return found
+
+
+@pytest.mark.parametrize(
+    "path",
+    sorted(p for p in APP.rglob("*.py") if p.name not in WRITE_CHECK_MODULES),
+    ids=lambda p: str(p.relative_to(APP)),
+)
+def test_only_the_write_check_program_uses_its_sender_or_to_raw(path: Path) -> None:
+    tree = ast.parse(path.read_text(), filename=str(path))
+    modules = _imported_modules(tree)
+    assert not {m for m in modules if "write_check" in m}
+    if path.name != "codec.py":
+        assert "app.modbus.codec.to_raw" not in modules
+        assert not any(isinstance(n, ast.Attribute) and n.attr == "to_raw" for n in ast.walk(tree))

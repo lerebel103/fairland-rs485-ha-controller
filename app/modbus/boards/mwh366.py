@@ -12,9 +12,11 @@ plausible value, and inlet temperature, setpoint and fault E3 matched the pump's
 - unit id range 1 to 16, and holding 200 (slave number) from the header;
 - holding 1 uses the MWH298 names: on the reference unit smart read 0 and silence read 1,
   which contradicts the MWH366 header (0 silence, 1 smart, 2 turbo);
-- the intended write allowlist stays power and power mode only.
+- the intended write allowlist is the mwh298 one: power, operating mode, power mode and the
+  three setpoints. The write check of 2026-12-03 confirmed every value of each on the AXCR21V,
+  except turbo, which was acknowledged but read back as smart without water flow.
 
-Nothing here performs I/O. The profile is unverified, so no register is writable.
+Nothing here performs I/O. The profile is verified on the reference unit (change verify-mwh366).
 """
 
 from __future__ import annotations
@@ -34,7 +36,9 @@ from app.modbus.model import (
 
 _C, _D, _H, _I = Table.COIL, Table.DISCRETE_INPUT, Table.HOLDING, Table.INPUT
 
-_INTENDED_WRITABLE = frozenset({"power", "power_mode"})
+_INTENDED_WRITABLE = frozenset(
+    {"power", "operating_mode", "power_mode", "target_temp_auto", "target_temp_heating", "target_temp_cooling"}
+)
 _REGISTER_STARTS = tuple(range(0, 33, 3))  # 0, 3, ..., 30: registers 0-32
 
 _ADDED = (
@@ -117,6 +121,6 @@ PROFILE = BoardProfile(
     ),
     text_fields=(),
     raw_fields=(),
-    verification=Verification.UNVERIFIED,
+    verification=Verification.VERIFIED,
     sources=("docs/hardware/mwh366-v9.md", "docs/boards/mwh366.md (probe observations)", "the mwh298 profile"),
 )

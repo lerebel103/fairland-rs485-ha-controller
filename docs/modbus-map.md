@@ -4,7 +4,7 @@ What every board shares: transport, bus rules, decoding and the write policy. Th
 
 | Board key | Boards | Page | Status |
 |---|---|---|---|
-| `mwh366` (default) | MWH366, MWH367, MWH381. The reference unit's MWH366-V9 | [`boards/mwh366.md`](boards/mwh366.md) | unverified; serves the MWH298 map on the reference unit |
+| `mwh366` (default) | MWH366, MWH367, MWH381. The reference unit's MWH366-V9 | [`boards/mwh366.md`](boards/mwh366.md) | verified on the reference unit (2026-12-03); serves the MWH298 map |
 | `mwh298` | MWH216, MWH298 | [`boards/mwh298.md`](boards/mwh298.md) | unverified |
 
 The project's reference unit is a TiLAB TurboSilence AXCR21V, a rebadged Fairland with an MWH366-V9 board ([`hardware/mwh366-v9.md`](hardware/mwh366-v9.md)). The register tables on each board page are rendered from the profile (`make modbus-map`); a unit test fails if a page is stale.
@@ -49,12 +49,14 @@ There is no power register. Compressor power is estimated as `compressor_current
 
 Each register carries an **intended** write flag, shown in the **Write** column of a board page:
 
-- **app (intended)**: the app may write it once its board profile is verified. The complete list per board is the intended allowlist: `mwh298` power, operating mode, power mode and the three setpoints; `mwh366` power and fan speed selection (`power_mode`).
+- **app (intended)**: the app may write it once its board profile is verified. The complete list per board is the intended allowlist: `mwh298` and `mwh366` both: power, operating mode, power mode and the three setpoints.
 - **device only**: the pump accepts writes, but the app must never issue one. This covers forced defrost, factory reset, the slave number, and the pump, defrost and expansion-valve service parameters.
 - **—**: read-only on the pump.
 
-**Writes are gated on verification.** A profile marked `unverified` permits no write at all, whatever its intended allowlist. Both shipped profiles are unverified. `BoardProfile.may_write` is true only for a verified profile and a register on its intended allowlist, and `app/modbus/codec.py` refuses to encode a value otherwise. Marking a profile verified, and moving a register to **app**, each need an approved OpenSpec change. Unit tests in `tests/unit/test_boards.py` pin both allowlists.
+**Writes are gated on verification.** A profile marked `unverified` permits no write at all, whatever its intended allowlist. `mwh366` is verified (2026-12-03); `mwh298` is not. `BoardProfile.may_write` is true only for a verified profile and a register on its intended allowlist, and `app/modbus/codec.py` refuses to encode a value otherwise. Marking a profile verified, and moving a register to **app**, each need an approved OpenSpec change. Unit tests in `tests/unit/test_boards.py` pin both allowlists.
 
-**Writes are confirmed and never retried.** `ModbusClient.write` encodes through the codec first (so an unverified profile, an off-allowlist key or a bad value is refused before any I/O, a connection attempt included), sends function 05 or 06 once, then reads the value back through the poll-plan block that covers it and reports `confirmed`, `mismatch` (both raw values) or `failed` (with the reason). A repeated write after a timeout could double-apply, so a failure is reported, not retried. The first live write needs its own approved change.
+**The write check is the one exception (2026-12-03).** `python -m app.modbus.write_check` produces the evidence for verification. It does not use `codec.encode` or `ModbusClient.write`; it converts values with `codec.to_raw` and sends through its own `WriteCheckLink`, which reads only poll-plan blocks and writes only the pinned candidates (`power`, `operating_mode`, `power_mode`, `target_temp_auto`, `target_temp_heating`, `target_temp_cooling`) with function 05 or 06, at the board's spacing, never retrying. Each candidate goes through every value in its range, is read back straight away and after a settle time, and is restored to its original value before the next. Tests keep `to_raw` and the write-check modules out of the rest of `app/`. See `openspec/specs/write-check/spec.md` once archived.
+
+**Writes are confirmed and never retried.** `ModbusClient.write` encodes through the codec first (so an unverified profile, an off-allowlist key or a bad value is refused before any I/O, a connection attempt included), sends function 05 or 06 once, then reads the value back through the poll-plan block that covers it and reports `confirmed`, `mismatch` (both raw values) or `failed` (with the reason). A repeated write after a timeout could double-apply, so a failure is reported, not retried. The first caller is the Home Assistant controls (change `mqtt-controls`).
 
 The same raw value can select a different mode on different families (holding register 1: smart is 0 on `mwh298` and 1 on `mwh366`), so a value must only ever be encoded through the profile of the board in use.

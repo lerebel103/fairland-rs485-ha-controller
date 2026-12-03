@@ -33,7 +33,16 @@ def encode(profile: BoardProfile, key: str, value: float | int | bool) -> int:
     register = profile.register(key)
     if not profile.may_write(key):
         raise PermissionError(f"{key}: writes are not permitted on board {profile.key} ({profile.verification.value})")
+    return to_raw(register, value)
 
+
+def to_raw(register: Register, value: float | int | bool) -> int:
+    """Convert an engineering value into the raw value for `register`, with no permission check.
+
+    Raises ValueError when the value is the wrong type, not finite, outside the register's range
+    or off its step. The controller goes through `encode`; only the write-check program
+    (`app.modbus.write_check`) calls this directly.
+    """
     match register.codec:
         case Codec.BOOL:
             if not isinstance(value, bool):
