@@ -102,12 +102,12 @@ class PollLoop:
         Start the polling cycle.
 
         Runs until stop() is called. Each cycle:
-        1. Sleep for poll_interval_s
+        1. Wait until the next poll is due (one interval after the previous poll started); queued
+           commands are written during the wait, once a first poll has completed
         2. Check shutdown flag
         3. Call client.poll()
-        4. Update state.poll_snapshot
-        5. Apply any queued commands
-        6. Notify subscribers
+        4. Update state.poll_snapshot and notify subscribers
+        5. Apply the commands queued during the poll (each write notifies subscribers itself)
         """
         self._shutdown = False  # Reset shutdown flag to allow restart
         self._wake.clear()
