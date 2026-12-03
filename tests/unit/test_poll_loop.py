@@ -1078,6 +1078,33 @@ class TestStartToStartReview:
         assert sleeper.calls[2] == pytest.approx(4.0)  # 5 s from the poll start, 1 s already gone
         await finish(loop, task)
 
+    async def test_an_interval_change_during_a_command_burst_shortens_the_rest_of_it(self, config):
+        """L5.3: the deadline follows the interval for every write, not only the first."""
+
+        class WriteChangesInterval(SlowPollClient):
+            burst = 0
+
+            async def write(self, key, value):
+                if self.polls == 1:
+                    self.burst += 1  # writes made before the next poll
+                if self.burst == 1:
+                    loop._on_config_update(config, with_interval(config, 1.0))
+                self._clock.now += 0.3
+                return await super().write(key, value)
+
+        clock, sleeper = Clock(), Sleeper()
+        client = WriteChangesInterval(clock, 0.0)
+        loop = make_loop(client, with_interval(config, 10.0), sleep_fn=sleeper, monotonic=clock)
+        task = asyncio.create_task(loop.run())
+        await until(lambda: len(sleeper.calls) == 1)
+        release_and_advance(sleeper, clock)
+        await until(lambda: client.polls == 1 and len(sleeper.calls) == 2)
+        for _ in range(20):
+            loop.enqueue_command("power_mode", 1)
+        await until(lambda: client.polls >= 2)
+        assert client.burst == 4  # 1 s of 0.3 s writes before the next poll, not all 20 queued
+        await finish(loop, task)
+
     async def test_a_setpoint_only_update_leaves_the_wait_running(self, config):
         """L5.5: a config change that keeps the interval does not end or restart the wait."""
         loop, client, sleeper, clock, task = await started_scheduled(config, poll_s=0.0)

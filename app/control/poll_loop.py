@@ -123,7 +123,7 @@ class PollLoop:
                 while (remaining := next_start - self._monotonic()) > 0:
                     woken = await self._idle_wait(remaining)
                     if woken == _COMMANDS:
-                        await self._apply_commands(next_start)
+                        await self._apply_commands(between_polls=True)
                     elif woken != _RESCHEDULE:
                         break
                     if self._shutdown:
@@ -340,7 +340,7 @@ class PollLoop:
 
         return replace(new_state, poll_error_count=poll_error_count)
 
-    async def _apply_commands(self, deadline: float | None = None) -> None:
+    async def _apply_commands(self, between_polls: bool = False) -> None:
         """
         Apply all queued commands via client.write().
 
@@ -349,8 +349,10 @@ class PollLoop:
         subscriber callback) is kept. Each result is published before the next write (P4.5).
         """
         while self._command_queue:
-            if deadline is not None and self._monotonic() >= deadline:
-                return  # between polls only until the next poll is due; the rest follows that poll
+            # Between polls only until the next poll is due, recomputed before each write so an
+            # interval change made during a write applies to the rest of the burst.
+            if between_polls and self._monotonic() >= self._cycle_start + self._poll_interval_s:
+                return  # the rest follows that poll
             command = self._command_queue.popleft()
             failed = False
             try:

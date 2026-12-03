@@ -814,3 +814,31 @@ async def test_diagnostic_pump_readings_are_still_published(env: Env) -> None:
     await env.until(lambda: env.mqtt.published(exhaust))
     assert env.mqtt.published(exhaust) == [("55.0", 0, False)]
     assert env.mqtt.published(topics.state_topic(NODE, "sensor", "pfc_voltage")) == [("315", 0, False)]
+
+
+async def test_a_paused_replay_does_not_overwrite_a_newer_snapshot(env: Env) -> None:
+    """A cached replay held up mid-publish cannot send its old state after a newer snapshot."""
+    sent: list[tuple[str, str]] = []
+    gate = asyncio.Event()
+    started = asyncio.Event()
+    armed = False
+
+    class GatedSession:
+        async def publish(self, topic, payload, qos=0, retain=False) -> None:
+            if topic == INLET and armed and not started.is_set():
+                started.set()
+                await gate.wait()
+            if topic == INLET:
+                sent.append((topic, payload))
+
+    session = GatedSession()
+    await env.bridge._process(session, snap(20.0))
+    sent.clear()
+    armed = True
+    replay = asyncio.create_task(env.bridge._publish_cached(session))
+    await started.wait()
+    newer = asyncio.create_task(env.bridge._process(session, snap(25.0)))
+    await asyncio.sleep(0)
+    gate.set()
+    await asyncio.gather(replay, newer)
+    assert sent[-1][1] == "25.0"

@@ -225,6 +225,7 @@ class HaBridge:
         self._slot: PollSnapshot | None = None
         self._latest: PollSnapshot | None = None  # the newest offered pass, merged with later read-backs
         self._event = asyncio.Event()
+        self._publish_lock = asyncio.Lock()  # one publisher at a time: a replay never overtakes a newer snapshot
         self._stop = asyncio.Event()
         self._closing = False
         self._attempt = 0
@@ -402,30 +403,32 @@ class HaBridge:
             await self._pub(session, topic, "", retain=True)
 
     async def _publish_cached(self, session: MqttSession) -> None:
-        if self._cache_avail is None:
-            # No pass yet: overwrite whatever `online` a previous run left retained (the link starts offline)
-            self._cache_avail = availability_message(self._node, self._link.online)
-        await self._send_all(session, [self._cache_avail])
-        self._pump_sent = self._cache_avail.payload
-        await self._send_all(session, self._cache_state)
+        async with self._publish_lock:
+            if self._cache_avail is None:
+                # No pass yet: overwrite whatever `online` a previous run left retained (the link starts offline)
+                self._cache_avail = availability_message(self._node, self._link.online)
+            await self._send_all(session, [self._cache_avail])
+            self._pump_sent = self._cache_avail.payload
+            await self._send_all(session, self._cache_state)
 
     async def _process(self, session: MqttSession, snapshot: PollSnapshot) -> None:
-        self._cache_state = build_state_messages(self._profile, self._node, snapshot, self._diag)
-        self._cache_state += control_state_messages(self._profile, self._node, snapshot.values, self._controls)
-        self._cache_avail = availability_message(self._node, self._link.online)
-        if self._cache_avail.payload != self._pump_sent:
-            await self._send_all(session, [self._cache_avail])
-            log.info(
-                "heat pump is %s (%d blocks read, %d failed)",
-                self._cache_avail.payload,
-                snapshot.blocks_ok,
-                snapshot.blocks_failed,
-            )
-            self._pump_sent = self._cache_avail.payload
-        await self._send_all(session, self._cache_state)
-        if not self._published_state:
-            self._published_state = True
-            log.info("published the first heat pump state to Home Assistant (%d messages)", len(self._cache_state))
+        async with self._publish_lock:
+            self._cache_state = build_state_messages(self._profile, self._node, snapshot, self._diag)
+            self._cache_state += control_state_messages(self._profile, self._node, snapshot.values, self._controls)
+            self._cache_avail = availability_message(self._node, self._link.online)
+            if self._cache_avail.payload != self._pump_sent:
+                await self._send_all(session, [self._cache_avail])
+                log.info(
+                    "heat pump is %s (%d blocks read, %d failed)",
+                    self._cache_avail.payload,
+                    snapshot.blocks_ok,
+                    snapshot.blocks_failed,
+                )
+                self._pump_sent = self._cache_avail.payload
+            await self._send_all(session, self._cache_state)
+            if not self._published_state:
+                self._published_state = True
+                log.info("published the first heat pump state to Home Assistant (%d messages)", len(self._cache_state))
 
     # -- incoming ----------------------------------------------------------------------------
 
@@ -439,7 +442,8 @@ class HaBridge:
                     await self._publish_cached(session)
             elif message.topic in self._control_topics and self._control_handler is not None:
                 replies = self._control_handler.handle(message.topic, message.payload, message.retain)
-                await self._send_all(session, replies)
+                async with self._publish_lock:
+                    await self._send_all(session, replies)
             elif message.topic in self._commands:
                 replies = await self._handler.handle(message.topic, message.payload, message.retain)
                 await self._send_all(session, replies)
