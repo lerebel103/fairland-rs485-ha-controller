@@ -180,7 +180,7 @@ control_topic_st = st.one_of(st.sampled_from(CONTROL_COMMANDS), topic_st)
 control_payload_st = st.one_of(
     payload_st,
     st.sampled_from(
-        [b"ON", b"OFF", b"off", b"auto", b"heat", b"cool", b"smart", b"silence", b"super_silence", b"turbo"]
+        [b"ON", b"OFF", b"off", b"auto", b"heat", b"cool", b"Smart", b"Silence", b"Super silence", b"Turbo", b"turbo"]
     ),
     st.integers(-5, 60).map(lambda n: str(n).encode()),
     st.floats(allow_nan=True, allow_infinity=True).map(lambda f: repr(f).encode()),
@@ -237,7 +237,7 @@ def test_random_messages_only_enqueue_allowed_keys_with_valid_values(messages: l
 
 def test_a_valid_command_is_enqueued_and_a_retained_one_is_not() -> None:
     messages = [
-        FakeIncoming(topics.control_command(NODE, "power_mode"), b"turbo"),
+        FakeIncoming(topics.control_command(NODE, "power_mode"), b"Turbo"),
         FakeIncoming(topics.control_command(NODE, "power"), b"ON", True),
         FakeIncoming(topics.control_command(NODE, "climate/temperature"), b"30"),
         FakeIncoming(topics.control_command(NODE, "forced_defrost"), b"ON"),

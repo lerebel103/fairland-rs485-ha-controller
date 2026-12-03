@@ -169,8 +169,8 @@ def test_enum_sensors_carry_options():
         p = entries[key][1]
         assert p["device_class"] == "enum"
         assert p["options"] == list(spec[key].options)
-    assert entries["fault"][1]["options"][0] == "none"
-    assert entries["diag_verification"][1]["options"] == ["verified", "unverified"]
+    assert entries["fault"][1]["options"][0] == "No fault"
+    assert entries["diag_verification"][1]["options"] == ["Verified", "Unverified"]
 
 
 def test_fault_sensor_has_attributes_topic(entries):
@@ -292,8 +292,8 @@ def test_control_entities_use_control_topics_and_both_availability_topics(entrie
 def test_control_components_and_constraints(entries):
     assert entries["control_power"][1]["default_entity_id"].startswith("switch.")
     assert (entries["control_power"][1]["payload_on"], entries["control_power"][1]["payload_off"]) == ("ON", "OFF")
-    assert entries["control_power_mode"][1]["options"] == ["smart", "silence", "super_silence", "turbo"]
-    assert entries["control_operating_mode"][1]["options"] == ["auto", "heating", "cooling"]
+    assert entries["control_power_mode"][1]["options"] == ["Smart", "Silence", "Super silence", "Turbo"]
+    assert entries["control_operating_mode"][1]["options"] == ["Auto", "Heating", "Cooling"]
     heating = entries["control_target_temp_heating"][1]
     assert heating["default_entity_id"].startswith("number.")
     assert (heating["mode"], heating["min"], heating["max"], heating["step"]) == ("box", 18.0, 40.0, 1.0)
@@ -323,7 +323,7 @@ def test_climate_discovery_maps_the_registers():
     assert topic == f"homeassistant/climate/{NODE}_climate/config"
     base = f"fairland/{NODE}/control/climate"
     assert p["modes"] == ["off", "auto", "heat", "cool"]
-    assert p["preset_modes"] == ["smart", "silence", "super_silence", "turbo"]
+    assert p["preset_modes"] == ["Smart", "Silence", "Super silence", "Turbo"]
     assert p["mode_command_topic"] == f"{base}/mode/set" and p["mode_state_topic"] == f"{base}/mode/state"
     assert p["temperature_command_topic"] == f"{base}/temperature/set"
     assert p["temperature_state_topic"] == f"{base}/temperature/state"
@@ -375,3 +375,35 @@ def test_diagnostic_pump_sensors_keep_pump_availability(entries):
     assert p["entity_category"] == "diagnostic"
     assert {"topic": topics.pump_availability(NODE)} in p["availability"]
     assert p["state_topic"] == topics.state_topic(NODE, "sensor", "exhaust_temp")  # where state.py publishes it
+
+
+# ---- friendly-labels (P6.2, P6.8, P6.9) -------------------------------------------------------
+
+FAULT_CODE = re.compile(r"[EPF][0-9A-Za-z]")
+
+
+@pytest.mark.parametrize(
+    "profile",
+    [MWH366, replace(MWH366, verification=Verification.UNVERIFIED), PROFILES["mwh298"]],
+    ids=["mwh366", "mwh366-unverified", "mwh298"],
+)
+def test_every_shown_string_reads_as_text(profile):
+    for topic, p in build(profile):
+        name = p.get("name") or ""
+        assert "_" not in name, (topic, name)
+        assert not re.search(r"\(AIN\d+\)|\bDIN\d|\bOUT\d", name), (topic, name)
+        for option in [*p.get("options", []), *p.get("preset_modes", [])]:
+            if FAULT_CODE.fullmatch(option):
+                continue  # fault codes stay as the pump's display writes them
+            assert "_" not in option and option[:1].isupper(), (topic, option)
+        if "modes" in p:
+            assert p["modes"] == ["off", "auto", "heat", "cool"]  # Home Assistant translates these
+
+
+def test_names_lose_their_board_codes():
+    unverified = replace(MWH366, verification=Verification.UNVERIFIED)
+    names = {s.key: s.name for s in build_catalogue(unverified)}
+    assert names["inlet_temp"] == "Water inlet temperature"
+    assert names["evaporator_coil_temp"] == "Outer coil temperature, evaporator"
+    assert names["din1"] == "Digital input 1"
+    assert names["out9"] == "Output 9"

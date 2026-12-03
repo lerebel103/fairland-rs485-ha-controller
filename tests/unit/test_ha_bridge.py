@@ -614,11 +614,11 @@ async def test_controls_are_subscribed_and_a_command_reaches_the_port() -> None:
     env.bridge.offer(snap(**STATE))
     await env.until(lambda: env.mqtt.published(topics.control_state(NODE, "power")))
     assert env.mqtt.published(topics.control_state(NODE, "power")) == [("ON", 0, False)]
-    env.mqtt.inject(topics.control_command(NODE, "power_mode"), "turbo")
+    env.mqtt.inject(topics.control_command(NODE, "power_mode"), "Turbo")
     await env.until(lambda: env.commands.calls)
     assert env.commands.calls == [("power_mode", 3)]
     assert env.mqtt.published(topics.control_state(NODE, "power_mode")) == [
-        ("smart", 0, False)
+        ("Smart", 0, False)
     ]  # no state for the command
     await env.stop()
 
@@ -693,7 +693,7 @@ async def test_climate_is_discovered_published_and_commanded() -> None:
     mode = topics.control_state(NODE, "climate/mode")
     await env.until(lambda: env.mqtt.published(mode))
     assert env.mqtt.published(mode) == [("heat", 0, False)]
-    assert env.mqtt.published(topics.control_state(NODE, "climate/preset")) == [("smart", 0, False)]
+    assert env.mqtt.published(topics.control_state(NODE, "climate/preset")) == [("Smart", 0, False)]
     assert env.mqtt.published(f"homeassistant/climate/{NODE}_climate/config")
     env.mqtt.inject(topics.control_command(NODE, "climate/mode"), "cool")
     env.mqtt.inject(topics.control_command(NODE, "climate/temperature"), "30")
@@ -722,8 +722,8 @@ async def test_a_read_back_publishes_the_control_state_without_a_poll() -> None:
     avail_before = len(env.mqtt.published(PUMP_AVAIL))
     env.bridge.offer_values({"power_mode": 1})
     await env.until(lambda: len(env.mqtt.published(pm)) == 2)
-    assert env.mqtt.published(pm)[-1] == ("silence", 0, False)
-    assert env.mqtt.published(topics.control_state(NODE, "climate/preset"))[-1] == ("silence", 0, False)
+    assert env.mqtt.published(pm)[-1] == ("Silence", 0, False)
+    assert env.mqtt.published(topics.control_state(NODE, "climate/preset"))[-1] == ("Silence", 0, False)
     diag_after = _diag_payloads(env)
     assert {n: v[-1] for n, v in diag_after.items() if v} == {n: v[-1] for n, v in diag_before.items() if v}
     assert len(env.mqtt.published(PUMP_AVAIL)) == avail_before
@@ -767,7 +767,7 @@ async def test_a_later_pass_replaces_the_merged_values() -> None:
     await env.until(lambda: len(env.mqtt.published(pm)) == 2)
     env.bridge.offer(snap(**{**STATE, "power_mode": 0}))
     await env.until(lambda: len(env.mqtt.published(pm)) == 3)
-    assert env.mqtt.published(pm)[-1] == ("smart", 0, False)
+    assert env.mqtt.published(pm)[-1] == ("Smart", 0, False)
     await env.stop()
 
 
@@ -780,7 +780,7 @@ async def test_a_read_back_does_not_change_whether_commands_are_accepted() -> No
         env.bridge.offer(snap(ok=0, **STATE))  # three failed passes: pump offline
     await env.until(lambda: env.mqtt.published(PUMP_AVAIL) and env.mqtt.published(PUMP_AVAIL)[-1][0] == "offline")
     env.bridge.offer_values({"power_mode": 1})
-    env.mqtt.inject(topics.control_command(NODE, "power_mode"), "smart")
+    env.mqtt.inject(topics.control_command(NODE, "power_mode"), "Smart")
     await env.until(lambda: len(env.mqtt.published(topics.control_state(NODE, "power_mode"))) >= 1)
     await asyncio.sleep(0.01)
     assert env.commands.calls == []  # still offline: rejected (K3.4)

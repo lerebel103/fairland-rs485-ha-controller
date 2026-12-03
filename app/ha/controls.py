@@ -14,7 +14,7 @@ from decimal import Decimal
 from typing import Literal
 
 from app.ha import topics
-from app.ha.catalogue import slug
+from app.ha.catalogue import label, slug
 from app.ha.keys import Keys
 from app.ha.ports import CommandPort, CommandRejectedError
 from app.ha.state import HVAC_MODES, Message, control_state_messages
@@ -35,7 +35,7 @@ class ControlSpec:
     key: str  # register key, or "climate"
     component: ControlComponent
     name: str
-    options: tuple[str, ...] | None  # slugs, select only
+    options: tuple[str, ...] | None  # labels, select only
     minimum: float | None
     maximum: float | None
     step: float | None
@@ -71,7 +71,7 @@ def build_controls(profile: BoardProfile) -> tuple[ControlSpec, ...]:
     for key in ("operating_mode", "power_mode"):
         names = profile.value_names.get(key)
         if names is not None and profile.has(key) and profile.may_write(key):
-            options = tuple(slug(n) for n in names.values())
+            options = tuple(label(n) for n in names.values())
             specs.append(ControlSpec(key, "select", _NAMES[key], options, None, None, None, None))
     setpoint_keys = tuple(dict.fromkeys(profile.setpoint_by_operating_mode.values()))
     for key in setpoint_keys:
@@ -220,7 +220,7 @@ class ControlHandler:
         if spec.component == "select":
             names = self._profile.value_names[spec.key]
             for raw, name in names.items():
-                if text == slug(name):
+                if text == label(name):
                     return raw
             raise _InvalidError("not one of the options")
         return self._number(spec, text)

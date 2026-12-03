@@ -14,6 +14,7 @@ from app.ha.catalogue import (
     EntitySpec,
     build_catalogue,
     controlled_keys,
+    label,
     slug,
 )
 from app.modbus.boards import PROFILES
@@ -151,20 +152,20 @@ def test_no_total_state_class_outside_error_counters() -> None:
             assert e.key in ("diag_read_failures", "diag_decode_errors")
 
 
-def test_enum_options_are_slugs_of_value_names() -> None:
+def test_enum_options_are_labels_of_value_names() -> None:
     by = _by_key()
     for key, names in MWH366.value_names.items():
         e = by[key]
         assert e.device_class == "enum"
-        assert e.options == tuple(slug(n) for n in names.values())
-    assert "super_silence" in (by["power_mode"].options or ())
+        assert e.options == tuple(label(n) for n in names.values())
+    assert "Super silence" in (by["power_mode"].options or ())
 
 
 def test_fault_enum_options() -> None:
     e = _by_key()["fault"]
     codes = tuple(f.code for f in MWH366.faults.values())
     assert e.device_class == "enum"
-    assert e.options == ("none", *codes)
+    assert e.options == ("No fault", *codes)
     assert len(set(codes)) == len(codes)
 
 
@@ -206,7 +207,7 @@ def test_diagnostics() -> None:
     assert diag["diag_read_failures"].state_class == "total_increasing"
     assert diag["diag_decode_errors"].state_class == "total_increasing"
     v = diag["diag_verification"]
-    assert (v.device_class, v.options) == ("enum", ("verified", "unverified"))
+    assert (v.device_class, v.options) == ("enum", ("Verified", "Unverified"))
 
 
 def test_settings() -> None:

@@ -11,7 +11,7 @@ import re
 from dataclasses import dataclass
 from typing import Literal
 
-from app.modbus.model import BoardProfile, Codec, Evidence, Register
+from app.modbus.model import BoardProfile, Codec, Evidence, Register, Verification
 
 Component = Literal["sensor", "binary_sensor", "text", "number"]
 StateClass = Literal["measurement", "total_increasing"]
@@ -98,6 +98,8 @@ EXCLUDED_KEYS: frozenset[str] = frozenset(
     }
 )
 
+NO_FAULT = "No fault"  # the fault sensor when no fault bit is set (P6.5); "None" would read as unknown in HA
+
 # Day-to-day pump entities (change entity-categories, maintainer 2026-12-03). Every other register
 # entity is a diagnostic. The last six are only built when the profile has no control for them.
 STANDARD_KEYS: frozenset[str] = frozenset(
@@ -135,6 +137,24 @@ _NAMES = {
 }
 
 
+def label(text: str) -> str:
+    """What Home Assistant shows for a value name, e.g. 'super silence' -> 'Super silence'.
+
+    MQTT select options, climate presets and enum states are shown exactly as published (spec P6.2).
+    """
+    text = " ".join(text.replace("_", " ").split())
+    return text[:1].upper() + text[1:]
+
+
+_CODE_SUFFIX = re.compile(r"\s*\(AIN\d+\)$")
+_DIN_OUT = re.compile(r"\b(?:DIN|OUT)(\d+)$")
+
+
+def display_name(name: str) -> str:
+    """An entity name without board codes: 'Water inlet temperature (AIN1)' -> 'Water inlet temperature' (P6.8)."""
+    return _DIN_OUT.sub(r"\1", _CODE_SUFFIX.sub("", name))
+
+
 def slug(text: str) -> str:
     """Lowercase snake_case slug, e.g. 'super silence' -> 'super_silence'."""
     return re.sub(r"[^a-z0-9]+", "_", text.lower()).strip("_")
@@ -146,7 +166,7 @@ def _register_entity(profile: BoardProfile, r: Register) -> EntitySpec:
     options: tuple[str, ...] | None = None
     if names is not None:
         component: Component = "sensor"
-        options = tuple(slug(n) for n in names.values())
+        options = tuple(label(n) for n in names.values())
     elif r.codec is Codec.BOOL:
         component = "binary_sensor"
     else:
@@ -156,7 +176,7 @@ def _register_entity(profile: BoardProfile, r: Register) -> EntitySpec:
     return EntitySpec(
         key=r.key,
         component=component,
-        name=_NAMES.get(r.key, r.name),
+        name=_NAMES.get(r.key, display_name(r.name)),
         unit=r.unit or None if component == "sensor" and options is None else None,
         device_class=device_class,
         state_class=state_class,
@@ -209,7 +229,7 @@ def build_catalogue(profile: BoardProfile) -> tuple[EntitySpec, ...]:
             "sensor",
             "Fault",
             device_class="enum",
-            options=("none", *(f.code for f in profile.faults.values())),
+            options=(NO_FAULT, *(f.code for f in profile.faults.values())),
             pump=True,
         )
     )
@@ -238,7 +258,7 @@ def build_catalogue(profile: BoardProfile) -> tuple[EntitySpec, ...]:
             "sensor",
             "Profile verification",
             device_class="enum",
-            options=("verified", "unverified"),
+            options=(label(Verification.VERIFIED.value), label(Verification.UNVERIFIED.value)),
             category=diag,
         ),
     ]

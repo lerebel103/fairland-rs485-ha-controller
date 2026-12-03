@@ -50,9 +50,9 @@ def test_verified_profile_has_the_full_set(profile: BoardProfile) -> None:
     }
     assert specs["power"].component == "switch"
     assert specs["operating_mode"].component == "select"
-    assert specs["operating_mode"].options == ("auto", "heating", "cooling")
+    assert specs["operating_mode"].options == ("Auto", "Heating", "Cooling")
     assert specs["power_mode"].component == "select"
-    assert specs["power_mode"].options == ("smart", "silence", "super_silence", "turbo")
+    assert specs["power_mode"].options == ("Smart", "Silence", "Super silence", "Turbo")
     assert specs["climate"].component == "climate"
     expected = {
         "target_temp_auto": (12.0, 40.0),
@@ -139,13 +139,13 @@ def test_switch_rejects_everything_else_and_echoes_state(payload: str) -> None:
 @pytest.mark.parametrize(
     ("key", "payload", "raw"),
     [
-        ("operating_mode", "auto", 0),
-        ("operating_mode", "heating", 1),
-        ("operating_mode", "cooling", 2),
-        ("power_mode", "smart", 0),
-        ("power_mode", "silence", 1),
-        ("power_mode", "super_silence", 2),
-        ("power_mode", "turbo", 3),
+        ("operating_mode", "Auto", 0),
+        ("operating_mode", "Heating", 1),
+        ("operating_mode", "Cooling", 2),
+        ("power_mode", "Smart", 0),
+        ("power_mode", "Silence", 1),
+        ("power_mode", "Super silence", 2),
+        ("power_mode", "Turbo", 3),
     ],
 )
 def test_select_queues_the_raw_value_of_a_named_option(key: str, payload: str, raw: int) -> None:
@@ -154,12 +154,14 @@ def test_select_queues_the_raw_value_of_a_named_option(key: str, payload: str, r
     assert commands.calls == [(key, raw)]
 
 
-@pytest.mark.parametrize("payload", ["", "Auto", "super silence", "heat", "4", "0", "turbo ", "\u00e9"])
+@pytest.mark.parametrize(
+    "payload", ["", "auto", "super silence", "super_silence", "heat", "4", "0", "Turbo ", "\u00e9"]
+)
 def test_select_rejects_an_unknown_option(payload: str) -> None:
     handler, commands = make()
     replies = send(handler, "power_mode", payload)
     assert commands.calls == []
-    assert [m.payload for m in replies] == ["smart"]
+    assert [m.payload for m in replies] == ["Smart"]
 
 
 @pytest.mark.parametrize(
@@ -274,7 +276,7 @@ def test_second_gate_refuses_when_the_profile_stops_allowing_the_key() -> None:
     handler, commands = make()
     handler._profile = _without(MWH366, "power")
     send(handler, "power", "ON")
-    send(handler, "power_mode", "turbo")
+    send(handler, "power_mode", "Turbo")
     assert commands.calls == [("power_mode", 3)]
 
 
@@ -360,7 +362,7 @@ def test_invalid_hvac_mode_is_rejected_and_state_echoed(payload: str) -> None:
     assert {m.topic.rsplit("/", 2)[-2]: m.payload for m in replies} == {
         "mode": "heat",
         "temperature": "28.0",
-        "preset": "smart",
+        "preset": "Smart",
     }
 
 
@@ -399,14 +401,14 @@ def test_temperature_with_an_unknown_operating_mode_is_rejected() -> None:
     assert commands.calls == []
 
 
-@pytest.mark.parametrize(("payload", "raw"), [("smart", 0), ("silence", 1), ("super_silence", 2), ("turbo", 3)])
+@pytest.mark.parametrize(("payload", "raw"), [("Smart", 0), ("Silence", 1), ("Super silence", 2), ("Turbo", 3)])
 def test_preset_queues_the_power_mode(payload: str, raw: int) -> None:
     handler, commands = make()
     climate(handler, "preset", payload)
     assert commands.calls == [("power_mode", raw)]
 
 
-@pytest.mark.parametrize("payload", ["none", "eco", "Turbo", ""])
+@pytest.mark.parametrize("payload", ["none", "eco", "turbo", "super_silence", ""])
 def test_unknown_preset_is_rejected(payload: str) -> None:
     handler, commands = make()
     climate(handler, "preset", payload)
@@ -419,7 +421,7 @@ def test_climate_commands_are_ignored_retained_offline_or_when_full() -> None:
     offline, off_commands = make(online=False)
     assert climate(offline, "mode", "off") != []
     full, full_commands = make(reject=True)
-    assert climate(full, "preset", "turbo") != []
+    assert climate(full, "preset", "Turbo") != []
     assert commands.calls == off_commands.calls == full_commands.calls == []
 
 
@@ -438,7 +440,7 @@ def test_a_profile_without_a_climate_has_no_climate_topics() -> None:
 
 def test_climate_spec_carries_presets_and_the_widest_range() -> None:
     spec = _by_key(build_controls(MWH366))["climate"]
-    assert spec.options == ("smart", "silence", "super_silence", "turbo")
+    assert spec.options == ("Smart", "Silence", "Super silence", "Turbo")
     assert (spec.minimum, spec.maximum, spec.step, spec.unit) == (12.0, 40.0, 1.0, "°C")
 
 

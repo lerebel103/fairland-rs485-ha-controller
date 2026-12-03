@@ -14,7 +14,7 @@ from datetime import UTC, datetime
 from typing import TYPE_CHECKING
 
 from app.ha import topics
-from app.ha.catalogue import build_catalogue, slug
+from app.ha.catalogue import NO_FAULT, build_catalogue, label, slug
 from app.ha.ports import PollSnapshot
 from app.modbus.model import BoardProfile, Codec, Fault
 
@@ -84,7 +84,7 @@ def _diagnostic_messages(
     out = [
         msg("app_version", diag.app_version),
         msg("board", diag.board),
-        msg("verification", profile.verification.value),
+        msg("verification", label(profile.verification.value)),
     ]
     if snap is not None:
         out += [
@@ -133,7 +133,7 @@ def _enum_payload(profile: BoardProfile, key: str, value: float | int | bool) ->
     if names is None or isinstance(value, bool) or not isinstance(value, int):
         return None
     name = names.get(value)
-    return slug(name) if name is not None else None
+    return label(name) if name is not None else None
 
 
 MAX_STATE_CHARS = 255  # Home Assistant rejects a state longer than this
@@ -164,7 +164,7 @@ def _fault_messages(node: str, snap: PollSnapshot) -> list[Message]:
         ]
     }
     return [
-        Message(topics.state_topic(node, "sensor", "fault"), faults[0].code if faults else "none", False),
+        Message(topics.state_topic(node, "sensor", "fault"), faults[0].code if faults else NO_FAULT, False),
         Message(topics.state_topic(node, "sensor", "fault_description"), _fault_text(faults), False),
         Message(topics.fault_attributes(node), json.dumps(attrs), False),
         Message(topics.state_topic(node, "binary_sensor", "fault_active"), "ON" if faults else "OFF", False),
@@ -222,8 +222,8 @@ def _climate_messages(profile: BoardProfile, node: str, values: Mapping[str, flo
     mode_raw = values.get("operating_mode")
     power = values.get("power")
     if power is not None:
-        name = _enum_payload(profile, "operating_mode", mode_raw) if mode_raw is not None else None
-        hvac = HVAC_MODES.get(name or "") if power else "off"
+        name = profile.value_names.get("operating_mode", {}).get(mode_raw) if isinstance(mode_raw, int) else None
+        hvac = HVAC_MODES.get(slug(name) if name else "") if power else "off"
         if hvac:
             out.append(msg("mode", hvac))
     setpoint = profile.setpoint_by_operating_mode.get(mode_raw) if isinstance(mode_raw, int) else None

@@ -96,6 +96,8 @@ def test_numeric_rounding_and_no_unit_text():
     assert msgs[topic(MWH366, "inlet_temp")].payload == "26.5"
     assert msgs[topic(MWH366, "compressor_freq")].payload == "42"
     for m in msgs.values():
+        if "/diagnostic/" in m.topic:
+            continue  # text diagnostics such as "Verified" are not numbers
         assert not any(u in m.payload for u in ("°C", "Hz", "A", "V", "%"))
 
 
@@ -198,14 +200,14 @@ def enum_keys(profile) -> list[str]:
     return [k for k in ("operating_mode", "power_mode") if k in profile.value_names]
 
 
-def test_enum_payload_is_slug_of_profile_name():
-    from app.ha.catalogue import slug
+def test_enum_payload_is_label_of_profile_name():
+    from app.ha.catalogue import label
 
     for profile in (MWH298, U366):
         for key in enum_keys(profile):
             for raw, name in profile.value_names[key].items():
                 msgs = by_topic(build_state_messages(profile, NODE, snap({key: raw}), DIAG))
-                assert msgs[topic(profile, key)].payload == slug(name)
+                assert msgs[topic(profile, key)].payload == label(name)
                 assert msgs[topic(profile, key)].retain is False
 
 
@@ -231,7 +233,7 @@ def test_unnamed_values_empty_cases():
 
 def test_no_faults_gives_none_empty_attributes_and_off():
     msgs = by_topic(build_state_messages(MWH366, NODE, snap({}), DIAG))
-    assert msgs[topics.state_topic(NODE, "sensor", "fault")].payload == "none"
+    assert msgs[topics.state_topic(NODE, "sensor", "fault")].payload == "No fault"
     assert msgs[topics.state_topic(NODE, "sensor", "fault_description")].payload == "No fault"
     assert msgs[topics.state_topic(NODE, "binary_sensor", "fault_active")].payload == "OFF"
     attrs = msgs[topics.fault_attributes(NODE)]
@@ -266,7 +268,7 @@ def test_every_fault_has_a_short_name_of_at_most_two_words():
 
 def test_read_fault_block_with_no_faults_still_publishes_none():
     msgs = by_topic(build_state_messages(MWH366, NODE, snap({}, faults_read=True), DIAG))
-    assert msgs[topics.state_topic(NODE, "sensor", "fault")].payload == "none"
+    assert msgs[topics.state_topic(NODE, "sensor", "fault")].payload == "No fault"
     assert json.loads(msgs[topics.fault_attributes(NODE)].payload) == {"active_faults": []}
     assert msgs[topics.state_topic(NODE, "binary_sensor", "fault_active")].payload == "OFF"
 
@@ -345,7 +347,7 @@ def test_diagnostic_counters_start_at_zero_and_timestamp_is_absent():
 
 def test_diagnostics_without_snapshot_are_version_board_verification_only():
     payloads = diag_payloads(MWH366, None, DIAG)
-    assert payloads == {"app_version": "0.0.0", "board": "mwh366", "verification": MWH366.verification.value}
+    assert payloads == {"app_version": "0.0.0", "board": "mwh366", "verification": "Verified"}
 
 
 def test_diagnostics_after_success_and_failures():
@@ -376,8 +378,8 @@ def test_non_utc_timestamp_is_rendered_in_utc():
 
 def test_verification_payload_follows_profile():
     for profile in (MWH298, MWH366):
-        assert diag_payloads(profile, make_snap(1), DIAG)["verification"] == profile.verification.value
-        assert diag_payloads(profile, make_snap(1), DIAG)["verification"] in ("verified", "unverified")
+        assert diag_payloads(profile, make_snap(1), DIAG)["verification"] == profile.verification.value.capitalize()
+        assert diag_payloads(profile, make_snap(1), DIAG)["verification"] in ("Verified", "Unverified")
 
 
 def test_diagnostic_topics_match_catalogue_and_are_not_retained():
@@ -470,10 +472,10 @@ def test_control_state_payloads_follow_the_snapshot():
     expected = {
         topics.control_state(NODE, "climate/mode"): "heat",
         topics.control_state(NODE, "climate/temperature"): "28.0",
-        topics.control_state(NODE, "climate/preset"): "turbo",
+        topics.control_state(NODE, "climate/preset"): "Turbo",
         topics.control_state(NODE, "power"): "ON",
-        topics.control_state(NODE, "operating_mode"): "heating",
-        topics.control_state(NODE, "power_mode"): "turbo",
+        topics.control_state(NODE, "operating_mode"): "Heating",
+        topics.control_state(NODE, "power_mode"): "Turbo",
         topics.control_state(NODE, "target_temp_heating"): "28.0",
         topics.control_state(NODE, "target_temp_auto"): "25.5",
     }
@@ -515,7 +517,7 @@ def test_climate_state_follows_the_snapshot():
     assert _climate(values) == {
         "mode": "cool",
         "temperature": "22.5",
-        "preset": "silence",
+        "preset": "Silence",
         "current_temperature": "24.0",
     }
 
