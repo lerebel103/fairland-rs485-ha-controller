@@ -2,15 +2,21 @@
 
 from __future__ import annotations
 
+import logging
 from dataclasses import replace
 
 import pytest
+from hypothesis import given
+from hypothesis import strategies as st
 
-from app.ha.controls import ControlSpec, build_controls
+from app.ha import topics
+from app.ha.controls import ControlHandler, ControlSpec, build_controls
+from app.log_throttle import LogThrottle
 from app.modbus.boards import PROFILES
 from app.modbus.boards.mwh298 import PROFILE as MWH298
 from app.modbus.boards.mwh366 import PROFILE as MWH366
 from app.modbus.model import BoardProfile, Verification
+from tests.unit.fakes import FakeCommands
 
 VERIFIED_298 = replace(MWH298, verification=Verification.VERIFIED)
 UNVERIFIED_366 = replace(MWH366, verification=Verification.UNVERIFIED)
@@ -79,3 +85,231 @@ def test_every_spec_key_may_be_written(profile: BoardProfile) -> None:
     for spec in build_controls(profile):
         if spec.key != "climate":
             assert profile.may_write(spec.key)
+
+
+NODE = "pool_heat_pump"
+STATE = {
+    "power": True,
+    "operating_mode": 1,
+    "power_mode": 0,
+    "target_temp_auto": 25.0,
+    "target_temp_heating": 28.0,
+    "target_temp_cooling": 22.0,
+}
+
+
+def make(*, online: bool = True, reject: bool = False, profile: BoardProfile = MWH366):
+    commands = FakeCommands(reject=reject)
+    handler = ControlHandler(profile, NODE, commands, throttle=LogThrottle(logging.getLogger("test.controls")))
+    handler.observe(STATE, online)
+    return handler, commands
+
+
+def send(handler: ControlHandler, key: str, payload: bytes | str, retain: bool = False):
+    data = payload.encode() if isinstance(payload, str) else payload
+    return handler.handle(topics.control_command(NODE, key), data, retain)
+
+
+def test_command_topics_are_the_allowed_controls():
+    handler, _ = make()
+    assert handler.command_topics == tuple(sorted(topics.control_command(NODE, k) for k in STATE))
+    unverified, _ = make(profile=UNVERIFIED_366)
+    assert unverified.command_topics == ()
+
+
+@pytest.mark.parametrize(
+    ("payload", "queued"),
+    [("ON", [("power", True)]), ("OFF", [("power", False)])],
+)
+def test_switch_accepts_only_on_and_off(payload: str, queued: list) -> None:
+    handler, commands = make()
+    assert send(handler, "power", payload) == []
+    assert commands.calls == queued
+
+
+@pytest.mark.parametrize("payload", ["on", "off", "", "1", "true", "ON ", " ON", "On", "ON\n"])
+def test_switch_rejects_everything_else_and_echoes_state(payload: str) -> None:
+    handler, commands = make()
+    replies = send(handler, "power", payload)
+    assert commands.calls == []
+    assert [(m.topic, m.payload, m.retain) for m in replies] == [(topics.control_state(NODE, "power"), "ON", False)]
+
+
+@pytest.mark.parametrize(
+    ("key", "payload", "raw"),
+    [
+        ("operating_mode", "auto", 0),
+        ("operating_mode", "heating", 1),
+        ("operating_mode", "cooling", 2),
+        ("power_mode", "smart", 0),
+        ("power_mode", "silence", 1),
+        ("power_mode", "super_silence", 2),
+        ("power_mode", "turbo", 3),
+    ],
+)
+def test_select_queues_the_raw_value_of_a_named_option(key: str, payload: str, raw: int) -> None:
+    handler, commands = make()
+    assert send(handler, key, payload) == []
+    assert commands.calls == [(key, raw)]
+
+
+@pytest.mark.parametrize("payload", ["", "Auto", "super silence", "heat", "4", "0", "turbo ", "\u00e9"])
+def test_select_rejects_an_unknown_option(payload: str) -> None:
+    handler, commands = make()
+    replies = send(handler, "power_mode", payload)
+    assert commands.calls == []
+    assert [m.payload for m in replies] == ["smart"]
+
+
+@pytest.mark.parametrize(
+    ("key", "payload", "value"),
+    [
+        ("target_temp_heating", "28", 28.0),
+        ("target_temp_heating", "28.0", 28.0),
+        ("target_temp_heating", "18", 18.0),
+        ("target_temp_heating", "40", 40.0),
+        ("target_temp_cooling", "12", 12.0),
+        ("target_temp_cooling", "30.00", 30.0),
+        ("target_temp_auto", "12", 12.0),
+    ],
+)
+def test_number_accepts_in_range_on_step(key: str, payload: str, value: float) -> None:
+    handler, commands = make()
+    assert send(handler, key, payload) == []
+    assert commands.calls == [(key, value)]
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        "nan",
+        "inf",
+        "-inf",
+        "-1",
+        "1e1",
+        "1E1",
+        "",
+        " 28",
+        "28 ",
+        "28.5",
+        "17",
+        "41",
+        "0",
+        "28,0",
+        "+28",
+        "0x1c",
+        "２８",
+        "1" * 40,
+    ],
+)
+def test_number_rejects_bad_input(payload: str) -> None:
+    handler, commands = make()
+    replies = send(handler, "target_temp_heating", payload)
+    assert commands.calls == []
+    assert [m.payload for m in replies] == ["28.0"]
+
+
+def test_non_utf8_payload_is_rejected_without_raising() -> None:
+    handler, commands = make()
+    for key in STATE:
+        assert isinstance(send(handler, key, b"\xff\xfe\x00"), list)
+    assert commands.calls == []
+
+
+@given(payload=st.binary(max_size=40), key=st.sampled_from(sorted(STATE)))
+def test_handler_never_raises_and_queues_only_values_in_range(payload: bytes, key: str) -> None:
+    handler, commands = make()
+    send(handler, key, payload)
+    specs = {s.key: s for s in build_controls(MWH366)}
+    for queued_key, value in commands.calls:
+        assert queued_key == key
+        spec = specs[key]
+        if spec.component == "number":
+            assert spec.minimum <= value <= spec.maximum
+            assert (value - spec.minimum) % spec.step == 0
+        elif spec.component == "select":
+            assert isinstance(value, int) and value in MWH366.value_names[key]
+        else:
+            assert isinstance(value, bool)
+
+
+def test_retained_command_is_ignored_and_state_republished() -> None:
+    handler, commands = make()
+    replies = send(handler, "power", "OFF", retain=True)
+    assert commands.calls == []
+    assert [m.payload for m in replies] == ["ON"]
+
+
+def test_unknown_topic_and_climate_topic_queue_nothing() -> None:
+    handler, commands = make()
+    assert handler.handle(topics.control_command(NODE, "forced_defrost"), b"ON", False) == []
+    assert handler.handle(topics.control_command(NODE, "factory_reset"), b"ON", False) == []
+    assert handler.handle("fairland/other/control/power/set", b"ON", False) == []
+    assert commands.calls == []
+
+
+def test_queue_full_drops_the_command_and_echoes_state() -> None:
+    handler, commands = make(reject=True)
+    replies = send(handler, "power", "OFF")
+    assert commands.calls == []
+    assert [m.payload for m in replies] == ["ON"]
+
+
+def test_offline_pump_rejects_commands() -> None:
+    handler, commands = make(online=False)
+    replies = send(handler, "power", "OFF")
+    assert commands.calls == []
+    assert [m.payload for m in replies] == ["ON"]
+
+
+def test_no_command_is_accepted_before_the_first_poll() -> None:
+    commands = FakeCommands()
+    handler = ControlHandler(MWH366, NODE, commands)
+    assert send(handler, "power", "ON") == []
+    assert commands.calls == []
+
+
+def test_second_gate_refuses_when_the_profile_stops_allowing_the_key() -> None:
+    handler, commands = make()
+    handler._profile = _without(MWH366, "power")
+    send(handler, "power", "ON")
+    send(handler, "power_mode", "turbo")
+    assert commands.calls == [("power_mode", 3)]
+
+
+def test_rejection_with_no_known_value_echoes_nothing() -> None:
+    commands = FakeCommands()
+    handler = ControlHandler(MWH366, NODE, commands)
+    handler.observe({}, True)
+    assert send(handler, "power", "bad") == []
+
+
+def test_accepted_command_never_publishes_state() -> None:
+    handler, commands = make()
+    assert send(handler, "target_temp_cooling", "20") == []
+    assert len(commands.calls) == 1
+
+
+def test_a_thousand_invalid_commands_log_at_most_two_lines(caplog: pytest.LogCaptureFixture) -> None:
+    commands = FakeCommands()
+    handler = ControlHandler(MWH366, NODE, commands)  # the default throttle, as in the app
+    handler.observe(STATE, True)
+    with caplog.at_level(logging.DEBUG):
+        for i in range(1000):
+            send(handler, "target_temp_heating", f"bad{i}")
+            send(handler, "power", "x" * 500)
+    assert commands.calls == []
+    lines = [r for r in caplog.records if r.name == "app.ha.controls"]
+    assert len(lines) <= 2
+    assert all(len(r.getMessage()) < 300 for r in lines)
+
+
+def test_each_recurring_control_path_logs_once(caplog: pytest.LogCaptureFixture) -> None:
+    handler = ControlHandler(MWH366, NODE, FakeCommands(reject=True))
+    handler.observe(STATE, True)
+    with caplog.at_level(logging.DEBUG):
+        for _ in range(50):
+            send(handler, "power", "OFF")  # queue full
+            send(handler, "power", "OFF", retain=True)  # retained
+            handler.handle("fairland/x/control/y/set", b"1", False)  # unknown
+    assert len([r for r in caplog.records if r.name == "app.ha.controls"]) == 3

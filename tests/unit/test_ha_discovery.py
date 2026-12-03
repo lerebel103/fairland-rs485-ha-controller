@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import replace
 
 import pytest
 
 from app.ha import topics
 from app.ha.catalogue import build_catalogue
-from app.ha.discovery import build_discovery
+from app.ha.controls import build_controls
+from app.ha.discovery import build_discovery, control_discovery_topics
 from app.modbus.boards import PROFILES
 from app.modbus.boards.mwh366 import PROFILE as MWH366
+from app.modbus.model import Verification
 from tests.unit.fakes import FakeSettings
 
 NODE = "pool_heat_pump"
@@ -38,7 +41,8 @@ def entries():
 
 def test_one_payload_per_entity_on_discovery_topic(entries):
     specs = list(build_catalogue(MWH366))
-    assert set(entries) == {s.key for s in specs}
+    controls = {f"control_{c.key}" for c in build_controls(MWH366) if c.component != "climate"}
+    assert set(entries) == {s.key for s in specs} | controls
     for spec in specs:
         topic, _ = entries[spec.key]
         assert topic == topics.discovery_topic(spec.component, NODE, spec.key)
@@ -53,7 +57,7 @@ def test_common_fields_and_no_object_id(profile):
         assert "object_id" not in p
         assert p["unique_id"].startswith(f"fairland_{NODE}_")
         component, _, entity = p["default_entity_id"].partition(".")
-        assert component in ("sensor", "binary_sensor", "text", "number")
+        assert component in ("sensor", "binary_sensor", "text", "number", "switch", "select")
         assert entity == p["unique_id"].removeprefix("fairland_")
         assert p["origin"]["name"]
         assert p["origin"]["sw_version"] == VERSION
@@ -261,3 +265,51 @@ def test_no_payload_exposes_broker_credentials():
         text = json.dumps(build(profile)).lower()
         for word in ("broker", "username", "password"):
             assert word not in text, word
+
+
+CONTROLS = ("power", "operating_mode", "power_mode", "target_temp_auto", "target_temp_heating", "target_temp_cooling")
+
+
+def test_control_entities_use_control_topics_and_both_availability_topics(entries):
+    for key in CONTROLS:
+        topic, p = entries[f"control_{key}"]
+        component = p["default_entity_id"].partition(".")[0]
+        assert topic == topics.discovery_topic(component, NODE, f"control_{key}")
+        assert p["command_topic"] == topics.control_command(NODE, key)
+        assert p["state_topic"] == topics.control_state(NODE, key)
+        assert p["availability"] == [
+            {"topic": topics.app_availability(NODE)},
+            {"topic": topics.pump_availability(NODE)},
+        ]
+        assert p["availability_mode"] == "all"
+        assert "retain" not in p
+        assert "expire_after" not in p
+
+
+def test_control_components_and_constraints(entries):
+    assert entries["control_power"][1]["default_entity_id"].startswith("switch.")
+    assert (entries["control_power"][1]["payload_on"], entries["control_power"][1]["payload_off"]) == ("ON", "OFF")
+    assert entries["control_power_mode"][1]["options"] == ["smart", "silence", "super_silence", "turbo"]
+    assert entries["control_operating_mode"][1]["options"] == ["auto", "heating", "cooling"]
+    heating = entries["control_target_temp_heating"][1]
+    assert heating["default_entity_id"].startswith("number.")
+    assert (heating["mode"], heating["min"], heating["max"], heating["step"]) == ("box", 18.0, 40.0, 1.0)
+    assert heating["unit_of_measurement"] == "°C"
+
+
+def test_no_control_is_discovered_for_an_unverified_profile():
+    result = build(replace(MWH366, verification=Verification.UNVERIFIED))
+    assert not [
+        p
+        for _, p in result
+        if "command_topic" in p and p["command_topic"].startswith("fairland/pool_heat_pump/control/")
+    ]
+    assert not [t for t, _ in result if "_control_" in t]
+
+
+def test_control_discovery_topics_cover_every_possible_control():
+    found = set(control_discovery_topics(MWH366, NODE))
+    discovered = {t for t, _ in build() if "_control_" in t}
+    assert discovered <= found
+    assert f"homeassistant/climate/{NODE}_climate/config" in found
+    assert len(found) == 7

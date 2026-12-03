@@ -6,6 +6,7 @@ import asyncio
 import json
 import logging
 from collections.abc import Callable
+from dataclasses import replace
 from datetime import UTC, datetime
 
 import aiomqtt
@@ -21,12 +22,14 @@ from app.ha.bridge import (
     backoff_delay,
     validate_broker,
 )
-from app.ha.discovery import build_discovery
+from app.ha.controls import ControlHandler
+from app.ha.discovery import build_discovery, control_discovery_topics
 from app.ha.ports import PollSnapshot
 from app.ha.settings import SettingsHandler
 from app.log_throttle import LogThrottle
 from app.modbus.boards.mwh366 import PROFILE
-from tests.unit.fakes import FakeGateway, FakeMqtt, FakeSettings
+from app.modbus.model import Verification
+from tests.unit.fakes import FakeCommands, FakeGateway, FakeMqtt, FakeSettings
 
 NODE = "pool_heat_pump"
 VERSION = "1.2.3"
@@ -51,20 +54,29 @@ def snap(inlet: float = 20.0, ok: int = 1, **extra: float | int) -> PollSnapshot
 
 
 class Env:
-    def __init__(self, handler_cls: type[SettingsHandler] = SettingsHandler, mqtt: FakeMqtt | None = None) -> None:
+    def __init__(
+        self,
+        handler_cls: type[SettingsHandler] = SettingsHandler,
+        mqtt: FakeMqtt | None = None,
+        profile=PROFILE,
+        with_controls: bool = False,
+    ) -> None:
+        self.commands = FakeCommands()
         self.mqtt = mqtt or FakeMqtt()
         self.settings = FakeSettings(gateway_host="gw.local")
         self.sleeps: list[float] = []
         self.throttle = LogThrottle(logging.getLogger("test.bridge"))
         self.handler = handler_cls(self.settings, FakeGateway(), NODE, throttle=self.throttle, sleep=self.sleep)
+        self.controls = ControlHandler(profile, NODE, self.commands, throttle=self.throttle) if with_controls else None
         self.bridge = HaBridge(
-            PROFILE,
+            profile,
             NODE,
             VERSION,
             BROKER,
             self.mqtt,
             self.handler,
             self.settings,
+            control_handler=self.controls,
             throttle=self.throttle,
             sleep=self.sleep,
             rng=lambda: 0.5,
@@ -571,3 +583,96 @@ async def test_failed_passes_during_a_broker_outage_are_all_counted() -> None:
     await e.until(lambda: e.mqtt.published(PUMP_AVAIL)[-1][0] == "offline")
     assert e.mqtt.published(failed)[-1][0] == "3"
     await e.stop()
+
+
+CONTROL_KEYS = (
+    "power",
+    "operating_mode",
+    "power_mode",
+    "target_temp_auto",
+    "target_temp_heating",
+    "target_temp_cooling",
+)
+CONTROL_TOPICS = [topics.control_command(NODE, k) for k in CONTROL_KEYS]
+STATE = {"power": True, "operating_mode": 1, "power_mode": 0, "target_temp_heating": 28.0}
+
+
+async def test_controls_are_subscribed_and_a_command_reaches_the_port() -> None:
+    env = Env(with_controls=True)
+    env.start()
+    await env.online()
+    assert {e[1] for e in env.mqtt.events if e[0] == "subscribe"} == {
+        *COMMANDS,
+        *CONTROL_TOPICS,
+        topics.HA_STATUS_TOPIC,
+    }
+    env.bridge.offer(snap(**STATE))
+    await env.until(lambda: env.mqtt.published(topics.control_state(NODE, "power")))
+    assert env.mqtt.published(topics.control_state(NODE, "power")) == [("ON", 0, False)]
+    env.mqtt.inject(topics.control_command(NODE, "power_mode"), "turbo")
+    await env.until(lambda: env.commands.calls)
+    assert env.commands.calls == [("power_mode", 3)]
+    assert env.mqtt.published(topics.control_state(NODE, "power_mode")) == [
+        ("smart", 0, False)
+    ]  # no state for the command
+    await env.stop()
+
+
+async def test_a_rejected_command_republishes_the_current_state_and_a_retained_one_is_ignored() -> None:
+    env = Env(with_controls=True)
+    env.start()
+    await env.online()
+    env.bridge.offer(snap(**STATE))
+    await env.until(lambda: env.mqtt.published(topics.control_state(NODE, "power")))
+    env.mqtt.inject(topics.control_command(NODE, "power"), "off")
+    env.mqtt.inject(topics.control_command(NODE, "power"), "OFF", retain=True)
+    await env.until(lambda: len(env.mqtt.published(topics.control_state(NODE, "power"))) >= 3)
+    assert env.commands.calls == []
+    assert all(p == "ON" for p, _, _ in env.mqtt.published(topics.control_state(NODE, "power")))
+    await env.stop()
+
+
+async def test_without_a_control_handler_no_control_topic_is_subscribed_and_commands_are_ignored() -> None:
+    env = Env()
+    env.start()
+    await env.online()
+    assert {e[1] for e in env.mqtt.events if e[0] == "subscribe"} == {*COMMANDS, topics.HA_STATUS_TOPIC}
+    env.mqtt.inject(topics.control_command(NODE, "power"), "OFF")
+    await asyncio.sleep(0)
+    assert env.commands.calls == []
+    await env.stop()
+
+
+async def test_unverified_profile_clears_control_discovery_and_subscribes_nothing() -> None:
+    unverified = replace(PROFILE, verification=Verification.UNVERIFIED)
+    env = Env(profile=unverified, with_controls=True)
+    env.start()
+    await env.online()
+    cleared = control_discovery_topics(unverified, NODE)
+    assert len(cleared) == 7
+    for topic in cleared:
+        assert env.mqtt.published(topic) == [("", 1, True)]
+    assert {e[1] for e in env.mqtt.events if e[0] == "subscribe"} == {*COMMANDS, topics.HA_STATUS_TOPIC}
+    await env.stop()
+
+
+async def test_a_writable_profile_discovers_controls_and_clears_nothing(env: Env) -> None:
+    env.start()
+    await env.online()
+    published = [t for t, p, _, _ in env.mqtt.publishes if p == ""]
+    assert published == []
+    assert env.mqtt.published(f"homeassistant/switch/{NODE}_control_power/config")
+
+
+async def test_birth_message_republishes_control_discovery_and_state() -> None:
+    env = Env(with_controls=True)
+    env.start()
+    await env.online()
+    env.bridge.offer(snap(**STATE))
+    await env.until(lambda: env.mqtt.published(topics.control_state(NODE, "power")))
+    topic = f"homeassistant/switch/{NODE}_control_power/config"
+    before = len(env.mqtt.published(topic))
+    env.mqtt.inject(topics.HA_STATUS_TOPIC, "online")
+    await env.until(lambda: len(env.mqtt.published(topic)) > before)
+    await env.until(lambda: len(env.mqtt.published(topics.control_state(NODE, "power"))) >= 2)
+    await env.stop()

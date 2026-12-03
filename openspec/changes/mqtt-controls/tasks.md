@@ -18,17 +18,17 @@ Read only `design.md`, the delta specs, this file and the files listed in the de
 
 ## 4. Discovery and state
 
-- [ ] 4.1 Add control discovery to `app/ha/discovery.py` (`switch`, `select`, `number` with `mode: box`, min, max, step, unit; both availability topics; no command `retain`). Cases in `tests/unit/test_ha_discovery.py`. Covers K1.2, K1.3, K4.2. Verify: `uv run pytest tests/unit/test_ha_discovery.py -q`, `make check`.
-- [ ] 4.2 Add control state messages to `app/ha/state.py` (`ON`/`OFF`, option slug, decimal), published only for values present in the snapshot. Cases in `tests/unit/test_ha_state.py`. Covers K3.1, K3.3. Verify: `uv run pytest tests/unit/test_ha_state.py -q`, `make check`.
+- [x] 4.1 Add control discovery to `app/ha/discovery.py` (`switch`, `select`, `number` with `mode: box`, min, max, step, unit; both availability topics; no command `retain`). Cases in `tests/unit/test_ha_discovery.py`. Covers K1.2, K1.3, K4.2. Verify: `uv run pytest tests/unit/test_ha_discovery.py -q`, `make check`.
+- [x] 4.2 Add control state messages to `app/ha/state.py` (`ON`/`OFF`, option slug, decimal), published only for values present in the snapshot. Cases in `tests/unit/test_ha_state.py`. Covers K3.1, K3.3. Verify: `uv run pytest tests/unit/test_ha_state.py -q`, `make check`.
 
 ## 5. Command handling
 
-- [ ] 5.1 Add `ControlHandler.handle` in `app/ha/controls.py`: validation tables for switch, select and number (`ON`, `on`, empty, `1`; unknown option; `nan`, `inf`, `-1`, `1e1`, off-step, out of range, non-UTF-8), hypothesis property that a handler never raises and queues only values inside range, rejection echoes current state, retained messages ignored, queue-full handling, offline pump rejection, second gate on `may_write`. Covers K2.1–K2.4, K3.1, K3.2, K3.4, K4.1. Verify: `uv run pytest tests/unit/test_ha_controls.py -q`, `make check`.
-- [ ] 5.2 Wire throttle keys in `app/ha/keys.py`; test that 1000 invalid commands give at most 2 log lines and no password appears in logs. Covers K6.1. Verify: `uv run pytest tests/unit/test_ha_controls.py tests/unit/test_log_throttle.py -q`, `make check`.
+- [x] 5.1 Add `ControlHandler.handle` in `app/ha/controls.py`: validation tables for switch, select and number (`ON`, `on`, empty, `1`; unknown option; `nan`, `inf`, `-1`, `1e1`, off-step, out of range, non-UTF-8), hypothesis property that a handler never raises and queues only values inside range, rejection echoes current state, retained messages ignored, queue-full handling, offline pump rejection, second gate on `may_write`. Covers K2.1–K2.4, K3.1, K3.2, K3.4, K4.1. Verify: `uv run pytest tests/unit/test_ha_controls.py -q`, `make check`.
+- [x] 5.2 Wire throttle keys in `app/ha/keys.py`; test that 1000 invalid commands give at most 2 log lines and no password appears in logs. Covers K6.1. Verify: `uv run pytest tests/unit/test_ha_controls.py tests/unit/test_log_throttle.py -q`, `make check`.
 
 ## 6. Bridge
 
-- [ ] 6.1 In `app/ha/bridge.py` subscribe to control command topics, route them to `ControlHandler`, republish discovery on `homeassistant/status` `online`, and clear retained discovery of control entities when `build_controls` is empty. Cases in `tests/unit/test_ha_bridge.py` with `FakeMqtt`. Covers K1.1, K1.4, K4.1. Verify: `uv run pytest tests/unit/test_ha_bridge.py -q`, `make check`.
+- [x] 6.1 In `app/ha/bridge.py` subscribe to control command topics, route them to `ControlHandler`, republish discovery on `homeassistant/status` `online`, and clear retained discovery of control entities when `build_controls` is empty. Cases in `tests/unit/test_ha_bridge.py` with `FakeMqtt`. Covers K1.1, K1.4, K4.1. Verify: `uv run pytest tests/unit/test_ha_bridge.py -q`, `make check`.
 
 ## 7. No direct pump access
 

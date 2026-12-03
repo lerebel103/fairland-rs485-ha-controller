@@ -8,13 +8,18 @@ from __future__ import annotations
 
 import json
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from datetime import UTC, datetime
+from typing import TYPE_CHECKING
 
 from app.ha import topics
 from app.ha.catalogue import build_catalogue, slug
 from app.ha.ports import PollSnapshot
 from app.modbus.model import BoardProfile, Codec, Fault
+
+if TYPE_CHECKING:
+    from app.ha.controls import ControlSpec
 
 PUMP_OFFLINE_AFTER = 3
 
@@ -204,3 +209,27 @@ def build_state_messages(
     if snap.faults_read:
         messages += _fault_messages(node, snap)
     return messages
+
+
+def control_state_messages(
+    profile: BoardProfile, node: str, values: Mapping[str, float | int | bool], specs: tuple[ControlSpec, ...]
+) -> list[Message]:
+    """State of the switch, select and number controls, only for values present in `values` (spec K3).
+
+    The state is always what the pump reported on a poll, never what was commanded. Not retained.
+    """
+    out: list[Message] = []
+    for spec in specs:
+        if spec.component == "climate" or spec.key not in values:
+            continue
+        value = values[spec.key]
+        payload: str | None
+        if spec.component == "switch":
+            payload = "ON" if value else "OFF"
+        elif spec.component == "select":
+            payload = _enum_payload(profile, spec.key, value)
+        else:
+            payload = _number(value, 1)
+        if payload:
+            out.append(Message(topics.control_state(node, spec.key), payload, False))
+    return out

@@ -13,6 +13,7 @@ from hypothesis import strategies as st
 
 from app.ha import topics
 from app.ha.catalogue import build_catalogue
+from app.ha.controls import build_controls
 from app.ha.ports import PollSnapshot
 from app.ha.state import (
     PUMP_OFFLINE_AFTER,
@@ -23,6 +24,7 @@ from app.ha.state import (
     advance_link,
     availability_message,
     build_state_messages,
+    control_state_messages,
 )
 from app.modbus.boards import PROFILES
 from app.modbus.boards.mwh298 import PROFILE as MWH298
@@ -451,3 +453,36 @@ def test_a_single_name_longer_than_the_limit_is_truncated():
     template = next(iter(MWH366.faults.values()))
     fault = Fault(template.address, "E1", "x" * 400, template.kind)
     assert len(_fault_text([fault])) == 255
+
+
+def _control_states(values: dict) -> dict[str, tuple[str, bool]]:
+    messages = control_state_messages(MWH366, NODE, values, build_controls(MWH366))
+    return {m.topic: (m.payload, m.retain) for m in messages}
+
+
+def test_control_state_payloads_follow_the_snapshot():
+    got = _control_states(
+        {"power": True, "operating_mode": 1, "power_mode": 3, "target_temp_heating": 28.0, "target_temp_auto": 25.5}
+    )
+    expected = {
+        topics.control_state(NODE, "power"): "ON",
+        topics.control_state(NODE, "operating_mode"): "heating",
+        topics.control_state(NODE, "power_mode"): "turbo",
+        topics.control_state(NODE, "target_temp_heating"): "28.0",
+        topics.control_state(NODE, "target_temp_auto"): "25.5",
+    }
+    assert got == {t: (p, False) for t, p in expected.items()}
+
+
+def test_control_state_is_only_published_for_values_present():
+    assert _control_states({}) == {}
+    assert set(_control_states({"power": False})) == {topics.control_state(NODE, "power")}
+    assert _control_states({"power": False})[topics.control_state(NODE, "power")][0] == "OFF"
+
+
+def test_control_state_drops_unnamed_enum_and_non_finite_numbers():
+    assert _control_states({"power_mode": 99, "target_temp_auto": math.nan, "target_temp_cooling": math.inf}) == {}
+
+
+def test_unverified_profile_has_no_control_state():
+    assert control_state_messages(MWH366, NODE, {"power": True}, ()) == []

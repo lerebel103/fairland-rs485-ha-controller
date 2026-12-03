@@ -24,7 +24,8 @@ from typing import TYPE_CHECKING, Protocol
 import aiomqtt
 
 from app.ha import topics
-from app.ha.discovery import HOST_PATTERN, build_discovery
+from app.ha.controls import ControlHandler, build_controls
+from app.ha.discovery import HOST_PATTERN, build_discovery, control_discovery_topics
 from app.ha.keys import Keys
 from app.ha.ports import PollSnapshot, SettingsPort
 from app.ha.settings import INTERVAL, SettingsHandler
@@ -36,6 +37,7 @@ from app.ha.state import (
     advance_link,
     availability_message,
     build_state_messages,
+    control_state_messages,
     unnamed_values,
 )
 from app.log_throttle import LogThrottle, safe_text
@@ -192,6 +194,7 @@ class HaBridge:
         settings_handler: SettingsHandler,
         settings: SettingsPort,
         *,
+        control_handler: ControlHandler | None = None,
         throttle: LogThrottle | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         rng: Callable[[], float] = random.random,
@@ -204,6 +207,9 @@ class HaBridge:
         self._connector = connector
         self._handler = settings_handler
         self._settings = settings
+        self._controls = build_controls(profile)
+        self._control_handler = control_handler
+        self._control_topics = frozenset(control_handler.command_topics) if control_handler is not None else frozenset()
         self._throttle = throttle or LogThrottle(log)
         self._sleep = sleep
         self._rng = rng
@@ -233,6 +239,8 @@ class HaBridge:
         if unnamed:
             self._throttle.warning(Keys.UNNAMED, "raw value has no name in the board profile: %s", ", ".join(unnamed))
         self._link = advance_link(self._link, snapshot)
+        if self._control_handler is not None:
+            self._control_handler.observe(snapshot.values, self._link.online)
         self._diag = advance_diagnostics(self._diag, snapshot, len(unnamed))
         self._slot = snapshot
         self._event.set()
@@ -310,7 +318,7 @@ class HaBridge:
             await self._process(session, taken)  # the newest snapshot goes out before `online` (P11.3)
         else:
             await self._publish_cached(session)
-        for topic in (*sorted(self._commands), topics.HA_STATUS_TOPIC):
+        for topic in (*sorted(self._commands), *sorted(self._control_topics), topics.HA_STATUS_TOPIC):
             await session.subscribe(topic, 1)
         await self._pub(session, self._will.topic, "online", retain=True)
         log.info(
@@ -362,6 +370,9 @@ class HaBridge:
         entries = build_discovery(self._profile, self._node, self._version, self._handler.interval, self._settings)
         for topic, payload in entries:
             await self._pub(session, topic, json.dumps(payload), retain=True)
+        if not self._controls:  # K1.1: remove what an earlier run with a writable profile left behind
+            for topic in control_discovery_topics(self._profile, self._node):
+                await self._pub(session, topic, "", retain=True)
 
     async def _publish_cached(self, session: MqttSession) -> None:
         if self._cache_avail is None:
@@ -373,6 +384,7 @@ class HaBridge:
 
     async def _process(self, session: MqttSession, snapshot: PollSnapshot) -> None:
         self._cache_state = build_state_messages(self._profile, self._node, snapshot, self._diag)
+        self._cache_state += control_state_messages(self._profile, self._node, snapshot.values, self._controls)
         self._cache_avail = availability_message(self._node, self._link.online)
         if self._cache_avail.payload != self._pump_sent:
             await self._send_all(session, [self._cache_avail])
@@ -398,6 +410,9 @@ class HaBridge:
                     await self._publish_discovery(session)
                     await self._send_all(session, self._handler.startup_messages())
                     await self._publish_cached(session)
+            elif message.topic in self._control_topics and self._control_handler is not None:
+                replies = self._control_handler.handle(message.topic, message.payload, message.retain)
+                await self._send_all(session, replies)
             elif message.topic in self._commands:
                 replies = await self._handler.handle(message.topic, message.payload, message.retain)
                 await self._send_all(session, replies)
