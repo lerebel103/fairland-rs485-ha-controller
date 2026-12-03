@@ -50,7 +50,8 @@ def _candidate(profile: BoardProfile, c: CandidateCheck) -> list[str]:
         if c.values:
             lines.append("  restore: not needed (every value was refused)")
     elif c.restore.confirmed:
-        lines.append(f"  restore: confirmed at {_shown(profile, c.key, c.restore.read_back)}")
+        why = f" ({c.restore.reason})" if c.restore.reason else ""
+        lines.append(f"  restore: confirmed at {_shown(profile, c.key, c.restore.read_back)}{why}")
         for effect in c.restore.left_changed:
             lines.append(f"  NOT RESTORED neighbour: {effect.name} was {effect.before}, now {effect.after}")
     else:

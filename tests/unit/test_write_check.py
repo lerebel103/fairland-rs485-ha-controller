@@ -302,6 +302,20 @@ def test_a_neighbour_left_changed_after_restore_is_a_manual_action():
     assert exit_status(run) == EXIT_NOT_RESTORED
 
 
+def test_a_failed_restore_still_reports_a_neighbour_left_changed():
+    def after(p, t, a, v):
+        if (t, a) == (H, 0):
+            p.image[(H, 2)] = 120
+
+    pump, clock = pump_for(after_write=after, refuse=lambda t, a, v: 3 if (t, a, v) == (H, 0, 0) else None)
+    run = go(pump, clock, keys=("operating_mode",))
+    restore = by_key(run, "operating_mode").restore
+    assert restore is not None and not restore.confirmed
+    assert [(e.name, e.before, e.after) for e in restore.left_changed] == [("target_temp_auto", 112, 120)]
+    assert ManualAction("target_temp_auto", H, 2, 112, 120) in run.manual_actions
+    assert exit_status(run) == EXIT_NOT_RESTORED
+
+
 def test_rtu_reads_after_a_timeout_cannot_confirm():
     # Requests: 0 read, 1 write 1, 2 read (timeout), 3 read settled, ...
     pump, clock = pump_for(fail_at={2: "no_reply"})
@@ -475,6 +489,117 @@ def test_an_interrupt_stops_test_writes_and_restores():
     assert pump.image[(H, 1)] == 0
     assert run.end is RunEnd.INTERRUPTED
     assert exit_status(run) == EXIT_INTERRUPTED
+
+
+def test_a_stop_during_the_bus_gap_sends_no_test_write():
+    pump, clock = pump_for()
+    calls = []
+
+    def stop():
+        calls.append(1)
+        return len(calls) >= 3  # begin, before the sweep write, then the recheck after the gap
+
+    run = go(pump, clock, keys=("power_mode",), should_stop=stop)
+    assert pump.writes() == []
+    assert run.end is RunEnd.INTERRUPTED
+    assert exit_status(run) == EXIT_INTERRUPTED
+
+
+def _reopen_for(pump, clock):
+    async def reopen():
+        pump.connected = True
+        return link_for(pump, clock, keys=("power_mode",))
+
+    return reopen
+
+
+def test_a_drop_before_the_restore_was_applied_is_a_manual_action_with_no_second_write():
+    """W4.1, W4.4: the restore is written at most once; after the reconnect it is only re-read."""
+    # Requests: 0 read, 1..9 the sweep, 10 the restore write (lost, not applied), then reconnect and re-read.
+    pump, clock = pump_for(fail_at={10: "lost"})
+    run = go(pump, clock, keys=("power_mode",), reopen=_reopen_for(pump, clock))
+    assert run.reconnected
+    restore = by_key(run, "power_mode").restore
+    assert restore is not None and not restore.confirmed
+    assert restore.reason == (
+        "connection lost during the restore (restore write connection_lost); re-read after reconnecting shows 3"
+    )  # the first write's outcome stays in the report (review finding 3)
+    assert run.manual_actions == (ManualAction("power_mode", H, 1, 0, 3),)
+    assert [w for w in pump.writes() if w == ("write_register", 1, 0)] == [("write_register", 1, 0)]
+    assert exit_status(run) == EXIT_NOT_RESTORED
+
+
+def test_a_drop_after_the_restore_was_applied_is_confirmed_by_the_re_read():
+    """W4.4: lost only in its read-back; the re-read shows the original, and the report says how."""
+    pump, clock = pump_for(fail_at={11: "lost"})
+    run = go(pump, clock, keys=("power_mode",), reopen=_reopen_for(pump, clock))
+    restore = by_key(run, "power_mode").restore
+    assert restore is not None and restore.confirmed
+    assert "confirmed by a re-read after reconnecting (restore write acknowledged)" == restore.reason
+    assert [w for w in pump.writes() if w == ("write_register", 1, 0)] == [("write_register", 1, 0)]
+    assert pump.image[(H, 1)] == 0
+    assert exit_status(run) == EXIT_OK  # every value confirmed and the register restored
+
+
+def test_the_re_read_after_a_reconnect_waits_the_settle_time():
+    """PR #15 review: a restore applied late is not reported as a manual action."""
+    pump, clock = pump_for(fail_at={11: "lost"})
+    at_reopen: list[int] = []
+
+    async def reopen():
+        at_reopen.append(len(clock.sleeps))
+        pump.connected = True
+        return link_for(pump, clock, keys=("power_mode",))
+
+    run = go(pump, clock, keys=("power_mode",), reopen=reopen)
+    assert 5 in clock.sleeps[at_reopen[0] :]
+    assert by_key(run, "power_mode").restore.confirmed
+
+
+def test_a_timed_out_restore_is_a_manual_action_with_no_second_write():
+    """PR #15 review: no reply to the restore write is not a drop, so no reconnect and no second write."""
+    pump, clock = pump_for(fail_at={10: "no_reply"})
+    opened: list[int] = []
+
+    async def reopen():
+        opened.append(1)
+        return link_for(pump, clock, keys=("power_mode",))
+
+    run = go(pump, clock, keys=("power_mode",), reopen=reopen)
+    assert opened == []
+    assert [w for w in pump.writes() if w == ("write_register", 1, 0)] == [("write_register", 1, 0)]
+    assert run.manual_actions == (ManualAction("power_mode", H, 1, 0, 3),)
+    assert exit_status(run) == EXIT_NOT_RESTORED
+
+
+def test_a_failed_reconnect_during_the_restore_is_a_manual_action():
+    """PR #15 review: the drop path with a reconnect that fails."""
+    pump, clock = pump_for(fail_at={11: "lost"})
+
+    async def reopen():
+        raise ConnectionError("no")
+
+    run = go(pump, clock, keys=("power_mode",), reopen=reopen)
+    assert run.manual_actions == (ManualAction("power_mode", H, 1, 0, None),)
+    assert [w for w in pump.writes() if w == ("write_register", 1, 0)] == [("write_register", 1, 0)]
+    assert exit_status(run) == EXIT_NOT_RESTORED
+
+
+def test_a_refused_restore_with_a_lost_read_back_is_not_written_again():
+    """Review finding 2: a refusal is an answer, not a drop: no reconnect, no second write."""
+    pump, clock = pump_for(fail_at={11: "lost"}, refuse=lambda t, a, v: 4 if (t, a, v) == (H, 1, 0) else None)
+    opened = []
+
+    async def reopen():
+        opened.append(1)
+        pump.connected = True
+        return link_for(pump, clock, keys=("power_mode",))
+
+    run = go(pump, clock, keys=("power_mode",), reopen=reopen)
+    assert opened == []
+    assert [w for w in pump.writes() if w == ("write_register", 1, 0)] == [("write_register", 1, 0)]
+    assert run.manual_actions and run.manual_actions[0].name == "power_mode"
+    assert exit_status(run) == EXIT_NOT_RESTORED
 
 
 def test_a_lost_connection_reconnects_once_and_restores():

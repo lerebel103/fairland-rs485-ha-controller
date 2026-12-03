@@ -129,6 +129,70 @@ def test_quiet_time_after_a_failed_request():
     assert client.calls[1].time - client.calls[0].time >= QUIET_AFTER_FAILURE_S
 
 
+def test_an_unexpected_client_error_still_applies_gap_and_quiet_time():
+    class BoomError(RuntimeError):
+        pass
+
+    link, client, clock = make([registers([0, 0, 0]), ack()])
+
+    async def broken(*a, **k):
+        raise BoomError
+
+    real = client.write_register
+    client.write_register = broken  # type: ignore[method-assign]
+    with pytest.raises(BoomError):
+        run(link.write(H, 1, 2))
+    assert QUIET_AFTER_FAILURE_S in clock.sleeps
+    client.write_register = real  # type: ignore[method-assign]
+    before = clock.monotonic()
+    run(link.write(H, 1, 0))
+    assert client.calls[-1].time - before >= 0
+
+
+def test_a_stop_after_the_gap_sends_nothing():
+    from app.modbus.write_check_link import WriteAbortedError
+
+    link, client, _ = make([ack(), ack()])
+    run(link.write(H, 1, 1))
+    with pytest.raises(WriteAbortedError):
+        run(link.write(H, 1, 2, abort_if=lambda: True))
+    assert len(client.calls) == 1
+    run(link.write(H, 1, 0))  # a restore passes no abort_if
+    assert len(client.calls) == 2
+
+
+def test_an_unexpected_error_is_recorded_as_a_failed_request():
+    link, client, _ = make([])
+
+    async def broken(*a, **k):
+        raise ValueError("x")
+
+    client.write_register = broken  # type: ignore[method-assign]
+    client.read_holding_registers = broken  # type: ignore[method-assign]
+    with pytest.raises(ValueError):
+        run(link.write(H, 1, 2))
+    with pytest.raises(ValueError):
+        run(link.read_block(HOLD))
+    assert [
+        (r["function_code"], r["address"], r.get("value"), r.get("count"), r["outcome"]) for r in link.requests
+    ] == [
+        (6, 1, 2, None, "failed"),
+        (3, 0, None, 3, "failed"),
+    ]
+
+
+def test_an_unexpected_read_error_applies_quiet_time():
+    link, client, clock = make([])
+
+    async def broken(*a, **k):
+        raise ValueError("x")
+
+    client.read_holding_registers = broken  # type: ignore[method-assign]
+    with pytest.raises(ValueError):
+        run(link.read_block(HOLD))
+    assert QUIET_AFTER_FAILURE_S in clock.sleeps
+
+
 def test_a_refused_write_is_an_answer():
     link, _, clock = make([error(2)])
     result = run(link.write(H, 1, 3))
@@ -227,3 +291,37 @@ def test_module_calls_only_reads_and_single_writes():
     assert not {a for a in attributes if a.startswith("write_") and a not in allowed}
     assert "write_coils" not in strings | attributes
     assert "write_registers" not in strings | attributes
+
+
+def test_a_malformed_read_reply_is_recorded_and_raised():
+    """Review finding 4: the classify_reply handler."""
+    link, client, clock = make([ack()])  # a write-style reply to a read: no registers
+    with pytest.raises(AttributeError):
+        run(link.read_block(HOLD))
+    assert link.requests[-1]["outcome"] == "failed"
+    assert QUIET_AFTER_FAILURE_S in clock.sleeps
+
+
+class _OddWriteReply(FakeWritableClient):
+    async def write_register(self, address, value, *, device_id):
+        await self._call("write_register", address, 1, device_id, value)
+        return object()  # no isError
+
+
+def test_a_malformed_write_reply_is_recorded_and_raised():
+    """Review finding 4: the reply.isError() handler."""
+    clock = FakeClock()
+    client = _OddWriteReply(clock, [ack()])
+    link = WriteCheckLink(
+        client,
+        unit_id=1,
+        read_blocks=frozenset({HOLD}),
+        write_targets={(H, 1): frozenset({0, 1, 2, 3})},
+        min_gap_s=0.06,
+        sleep=clock.sleep,
+        monotonic=clock.monotonic,
+    )
+    with pytest.raises(AttributeError):
+        run(link.write(H, 1, 2))
+    assert link.requests[-1]["outcome"] == "failed"
+    assert QUIET_AFTER_FAILURE_S in clock.sleeps
