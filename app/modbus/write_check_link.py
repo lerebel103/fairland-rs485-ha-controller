@@ -69,6 +69,10 @@ class WriteOutcome:
     unconfirmed: bool = False  # RTU: acknowledged after an earlier timeout, so the ack may be stale
 
 
+class WriteAbortedError(Exception):
+    """A test write was not sent because a stop was requested while waiting for the bus gap."""
+
+
 class WriteCheckLink:
     def __init__(
         self,
@@ -127,12 +131,14 @@ class WriteCheckLink:
         except ModbusException:
             result = BlockResult(spec, Outcome.FAILED, reason=FailReason.NO_REPLY)
         except BaseException:
+            self._record_unexpected(method, spec.table, spec.start, count=spec.count)
             await self._after_unexpected()
             raise
         else:
             try:
                 result = classify_reply(spec, reply)
             except BaseException:
+                self._record_unexpected(method, spec.table, spec.start, count=spec.count)
                 await self._after_unexpected()
                 raise
             if result.outcome is Outcome.OK and self._order_matched and self._timed_out_before:
@@ -141,7 +147,11 @@ class WriteCheckLink:
         self._record(method, spec.table, spec.start, result=result, count=spec.count)
         return result
 
-    async def write(self, table: Table, address: int, raw: int) -> WriteOutcome:
+    async def write(
+        self, table: Table, address: int, raw: int, *, abort_if: Callable[[], bool] | None = None
+    ) -> WriteOutcome:
+        """Write one value. `abort_if` is checked after the spacing wait, just before sending: a test write
+        passes the stop flag so an interrupt during the wait sends nothing; a restore write passes none."""
         allowed = self._write_targets.get((table, address))
         if allowed is None:
             raise ValueError(f"{table.value} {address} is not a write-check target")
@@ -154,6 +164,8 @@ class WriteCheckLink:
             self._record(method, table, address, write=outcome)
             return outcome
         await self._wait_gap()
+        if abort_if is not None and abort_if():
+            raise WriteAbortedError(f"{table.value} {address}: stop requested before sending")
         value: bool | int = bool(raw) if table is Table.COIL else raw
         try:
             reply = await getattr(self._client, method)(address, value, device_id=self._unit_id)
@@ -163,6 +175,7 @@ class WriteCheckLink:
         except ModbusException:
             outcome = WriteOutcome(table, address, raw, Outcome.FAILED, reason=FailReason.NO_REPLY)
         except BaseException:
+            self._record_unexpected(method, table, address, value=raw)
             await self._after_unexpected()
             raise
         else:
@@ -170,6 +183,7 @@ class WriteCheckLink:
                 is_error = reply.isError()
                 code = reply.exception_code if is_error else None
             except BaseException:
+                self._record_unexpected(method, table, address, value=raw)
                 await self._after_unexpected()
                 raise
             if is_error:
@@ -203,6 +217,18 @@ class WriteCheckLink:
         self._timed_out_before = self._timed_out_before or reason is FailReason.NO_REPLY
         if outcome is Outcome.FAILED and reason is not FailReason.CONNECTION_LOST:
             await self._sleep(QUIET_AFTER_FAILURE_S)
+
+    def _record_unexpected(
+        self, method: str, table: Table, address: int, *, count: int | None = None, value: int | None = None
+    ) -> None:
+        """An exception the link cannot classify: the request may have reached the pump, so it is on the record."""
+        entry: dict[str, Any] = {"function_code": FUNCTION_CODES[method], "table": table.value, "address": address}
+        if count is not None:
+            entry["count"] = count
+        if value is not None:
+            entry["value"] = value
+        entry |= {"outcome": Outcome.FAILED.value, "reason": "unexpected_error", "exception_code": None}
+        self.requests.append(entry)
 
     def _record(
         self,

@@ -29,7 +29,7 @@ from app.modbus.model import BoardProfile, Register, Table
 from app.modbus.probe import DEFAULT_PORT, InstallInterrupt, install_signal_handlers
 from app.modbus.probe import _output_path_error as output_path_error
 from app.modbus.readonly_link import BlockResult, BlockSpec, FailReason, Framing, Outcome, open_client
-from app.modbus.write_check_link import WriteCheckLink, WriteClient, WriteOutcome
+from app.modbus.write_check_link import WriteAbortedError, WriteCheckLink, WriteClient, WriteOutcome
 from app.version import __version__
 
 # The only registers this program may write. Pinned by tests/unit/test_write_check.py.
@@ -247,8 +247,9 @@ class _Runner:
         self._count(result.outcome, result.reason)
         return result
 
-    async def _write(self, table: Table, address: int, raw: int) -> WriteOutcome:
-        outcome = await self.link.write(table, address, raw)
+    async def _write(self, table: Table, address: int, raw: int, *, restore: bool = False) -> WriteOutcome:
+        # A test write rechecks the stop flag after the bus gap; a restore write always goes out (W4.2).
+        outcome = await self.link.write(table, address, raw, abort_if=None if restore else self._stopping)
         self._count(outcome.outcome, outcome.reason)
         return outcome
 
@@ -329,7 +330,13 @@ class _Runner:
                     pending.base, skipped_reason=f"stopped early: run {self.end.value if self.end else ''}"
                 )
                 break
-            w = await self._write(register.table, register.address, raw)
+            try:
+                w = await self._write(register.table, register.address, raw)
+            except WriteAbortedError:
+                pending.base = _replace(
+                    pending.base, skipped_reason=f"stopped early: run {self.end.value if self.end else ''}"
+                )
+                break
             if w.outcome is Outcome.REFUSED:
                 pending.values.append(ValueCheck(raw, ValueResult.REFUSED, exception_code=w.exception_code))
                 continue
@@ -382,20 +389,23 @@ class _Runner:
         self, register: Register, spec: BlockSpec, offset: int, original: int, baseline: tuple[int, ...]
     ) -> RestoreCheck:
         """W4: write the original once and confirm it. Never retried; a failure becomes a manual action."""
-        if not self.link.connected:
-            if self.reopen is None or self.reconnected:
-                return self._manual(register, original, None, "connection lost")
-            self.reconnected = True
-            self.link.close()  # one connection at a time
-            try:
-                self.link = await self.reopen()
-            except OSError:
-                return self._manual(register, original, None, "connection lost; reconnecting failed")
-            self.links.append(self.link)
-            await self.sleep(self.profile.read_rules.min_gap_s)  # the new link does not know the old one's timing
+        if not self.link.connected and not await self._reconnect():
+            return self._manual(register, original, None, self._reconnect_failure)
         w = await self.link.write(register.table, register.address, original)
         back = await self.link.read_block(spec)
+        if self.link.connection_lost and FailReason.CONNECTION_LOST in (w.reason, back.reason):
+            # The connection dropped during the restore. Reconnect once and read before deciding on a write:
+            # the first write may have been applied, so a blind replay is not allowed (W4.4).
+            if not await self._reconnect():
+                return self._manual(register, original, None, self._reconnect_failure)
+            w = None
+            back = await self.link.read_block(spec)
+            if back.outcome is Outcome.OK and back.values is not None and back.values[offset] != original:
+                w = await self.link.write(register.table, register.address, original)  # the one recovery write
+                back = await self.link.read_block(spec)
         last = back.values[offset] if back.outcome is Outcome.OK and back.values is not None else None
+        if w is None:
+            w = WriteOutcome(register.table, register.address, original, Outcome.OK)  # applied before the drop
         if w.outcome is Outcome.OK and not w.unconfirmed and last is not None and last != original:
             # The pump may apply a value late: read once more after the settle time. Never a second write.
             await self.sleep(self.settle_s)
@@ -414,6 +424,24 @@ class _Runner:
         left = self._changes(spec, baseline, back.values, offset)
         self._record_left(spec, left)
         return RestoreCheck(True, last, left)
+
+    _reconnect_failure = "connection lost"
+
+    async def _reconnect(self) -> bool:
+        """W4.4: the one reconnect of the run. False (with the reason in `_reconnect_failure`) if it cannot be used."""
+        if self.reopen is None or self.reconnected:
+            self._reconnect_failure = "connection lost"
+            return False
+        self.reconnected = True
+        self.link.close()  # one connection at a time
+        try:
+            self.link = await self.reopen()
+        except OSError:
+            self._reconnect_failure = "connection lost; reconnecting failed"
+            return False
+        self.links.append(self.link)
+        await self.sleep(self.profile.read_rules.min_gap_s)  # the new link does not know the old one's timing
+        return True
 
     def _record_left(self, spec: BlockSpec, left: tuple[SideEffect, ...]) -> None:
         for effect in left:
