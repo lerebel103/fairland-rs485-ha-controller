@@ -98,6 +98,10 @@ Every register the program changed SHALL be written back to its original raw val
 - **THEN** no further test write SHALL be sent, the changed registers SHALL be restored as in 4.2, the error SHALL be in the report and transcript, and an error after connecting that escapes the run SHALL exit with status 3 and a warning that writes may not be restored.
 
 
+#### Scenario: 4.7
+- **WHEN** the connection is lost during the restore itself (its write or its read-back), and the restore write was not refused
+- **THEN** the program SHALL use its one reconnect only to re-read the register; it SHALL NOT write the restore again. If the re-read shows the original it SHALL be confirmed, with the first write's outcome in the report; otherwise it SHALL be a manual action. A refused restore SHALL be a manual action without a reconnect.
+
 ### Requirement: Stopping on trouble (W5)
 The program SHALL stop testing after two failed requests in a row, or a lost connection, and then restore as in W4.
 

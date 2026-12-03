@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from datetime import UTC, datetime
 
 from app.modbus.boards import mwh366
@@ -68,6 +69,14 @@ def test_report_lists_each_candidate_and_value():
     assert "96 (18 °C)" in text
     assert "restore: NOT CONFIRMED (read-back differs)" in text
     assert "power  (coil 0)  original —  -> skipped" in text
+
+
+def test_report_shows_the_reason_of_a_confirmed_restore():
+    run = sample()
+    reason = "confirmed by a re-read after reconnecting (write lost)"
+    power_mode = replace(run.candidates[0], restore=RestoreCheck(True, 0, reason=reason))
+    text = render_report(replace(run, candidates=(power_mode,)), M366)
+    assert f"restore: confirmed at 0 (smart) ({reason})" in text
 
 
 def test_report_ends_with_a_summary_per_candidate():
