@@ -11,7 +11,7 @@ import pytest
 from app.ha import topics
 from app.ha.catalogue import build_catalogue
 from app.ha.controls import build_controls
-from app.ha.discovery import build_discovery, control_discovery_topics
+from app.ha.discovery import build_discovery, control_discovery_topics, superseded_discovery_topics
 from app.modbus.boards import PROFILES
 from app.modbus.boards.mwh366 import PROFILE as MWH366
 from app.modbus.model import Verification
@@ -112,7 +112,7 @@ def test_pump_entities_list_both_topics_with_mode_all(entries):
 
 
 def test_diagnostics_list_only_app_topic(entries):
-    diag = [s for s in build_catalogue(MWH366) if s.category == "diagnostic"]
+    diag = [s for s in build_catalogue(MWH366) if s.category == "diagnostic" and not s.pump]
     assert len(diag) == 9
     for spec in diag:
         p = entries[spec.key][1]
@@ -155,14 +155,16 @@ def test_compressor_power_estimate(entries):
 
 
 def test_absent_optional_fields_are_omitted(entries):
-    p = entries["compressor_demand"][1]
+    p = entries["defrosting"][1]
     assert p["expire_after"] == 10 * INTERVAL  # a stale on/off state must not look current
     for k in ("device_class", "unit_of_measurement", "state_class", "options", "entity_category"):
         assert k not in p
 
 
-def test_enum_sensors_carry_options(entries):
-    spec = {s.key: s for s in build_catalogue(MWH366)}
+def test_enum_sensors_carry_options():
+    unverified = replace(MWH366, verification=Verification.UNVERIFIED)  # keeps the mode sensors
+    entries = by_key(unverified)
+    spec = {s.key: s for s in build_catalogue(unverified)}
     for key in ("operating_mode", "power_mode", "fault", "diag_verification"):
         p = entries[key][1]
         assert p["device_class"] == "enum"
@@ -178,7 +180,8 @@ def test_fault_sensor_has_attributes_topic(entries):
     assert others == []
 
 
-def test_binary_sensors(entries):
+def test_binary_sensors():
+    entries = by_key(replace(MWH366, verification=Verification.UNVERIFIED))  # keeps the power sensor
     for key in ("power", "running", "defrosting", "compressor_demand", "fault_active", "diag_gateway_link"):
         topic, p = entries[key]
         assert topic.startswith("homeassistant/binary_sensor/")
@@ -341,3 +344,34 @@ def test_climate_without_an_inlet_temperature_register_has_no_current_temperatur
 
 def test_no_climate_for_an_unverified_profile():
     assert "climate" not in by_key(replace(MWH366, verification=Verification.UNVERIFIED))
+
+
+# ---- entity-categories (P8.6, P8.7) ---------------------------------------------------------
+
+DUPLICATE_TOPICS = [
+    f"homeassistant/binary_sensor/{NODE}_power/config",
+    *(
+        f"homeassistant/sensor/{NODE}_{k}/config"
+        for k in ("operating_mode", "power_mode", "target_temp_auto", "target_temp_heating", "target_temp_cooling")
+    ),
+]
+
+
+def test_superseded_sensor_topics_on_a_writable_profile():
+    """P8.7: the discovery topics a control replaces, to be cleared."""
+    assert sorted(superseded_discovery_topics(MWH366, NODE)) == sorted(DUPLICATE_TOPICS)
+    published = {t for t, _ in build(MWH366)}
+    assert not published & set(DUPLICATE_TOPICS)
+
+
+def test_no_superseded_topics_without_controls():
+    unverified = replace(MWH366, verification=Verification.UNVERIFIED)
+    assert superseded_discovery_topics(unverified, NODE) == []
+    assert set(DUPLICATE_TOPICS) <= {t for t, _ in build(unverified)}
+
+
+def test_diagnostic_pump_sensors_keep_pump_availability(entries):
+    p = entries["exhaust_temp"][1]
+    assert p["entity_category"] == "diagnostic"
+    assert {"topic": topics.pump_availability(NODE)} in p["availability"]
+    assert p["state_topic"] == topics.state_topic(NODE, "sensor", "exhaust_temp")  # where state.py publishes it

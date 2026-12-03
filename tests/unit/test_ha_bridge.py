@@ -23,7 +23,7 @@ from app.ha.bridge import (
     validate_broker,
 )
 from app.ha.controls import ControlHandler
-from app.ha.discovery import build_discovery, control_discovery_topics
+from app.ha.discovery import build_discovery, control_discovery_topics, superseded_discovery_topics
 from app.ha.ports import PollSnapshot
 from app.ha.settings import SettingsHandler
 from app.log_throttle import LogThrottle
@@ -114,7 +114,9 @@ async def env():
 
 
 def discovery_topics() -> list[str]:
-    return [t for t, _ in build_discovery(PROFILE, NODE, VERSION, 5, FakeSettings())]
+    # Discovery, then the empty payloads that remove sensors a control replaced (P8.7)
+    published = [t for t, _ in build_discovery(PROFILE, NODE, VERSION, 5, FakeSettings())]
+    return published + superseded_discovery_topics(PROFILE, NODE)
 
 
 async def test_startup_order_and_online_last(env: Env) -> None:
@@ -138,7 +140,8 @@ async def test_startup_order_and_online_last(env: Env) -> None:
 async def test_discovery_payloads_are_valid_json(env: Env) -> None:
     env.start()
     await env.online()
-    payloads = [p for t, p, _, _ in env.mqtt.publishes if t in set(discovery_topics())]
+    published = {t for t, _ in build_discovery(PROFILE, NODE, VERSION, 5, FakeSettings())}
+    payloads = [p for t, p, _, _ in env.mqtt.publishes if t in published]
     assert payloads and all(isinstance(json.loads(p), dict) for p in payloads)
 
 
@@ -349,7 +352,8 @@ async def test_shutdown_publishes_offline_and_clears_no_discovery(env: Env) -> N
     await env.bridge.shutdown()
     await asyncio.wait_for(env.task, 1)
     assert env.mqtt.events[before:] == [("publish", AVAIL, "offline", 1, True)]
-    assert not [p for p in env.mqtt.publishes if p[1] in ("", b"")]
+    cleared = {p[0] for p in env.mqtt.publishes if p[1] in ("", b"")}
+    assert cleared == set(superseded_discovery_topics(PROFILE, NODE))  # only the replaced sensors, at startup
     assert env.mqtt.disconnects == 1
     assert env.mqtt.connects == 1
 
@@ -657,11 +661,13 @@ async def test_unverified_profile_clears_control_discovery_and_subscribes_nothin
     await env.stop()
 
 
-async def test_a_writable_profile_discovers_controls_and_clears_nothing(env: Env) -> None:
+async def test_a_writable_profile_discovers_controls_and_clears_only_replaced_sensors(env: Env) -> None:
+    """K1.2, P8.7"""
     env.start()
     await env.online()
     published = [t for t, p, _, _ in env.mqtt.publishes if p == ""]
-    assert published == []
+    assert sorted(published) == sorted(superseded_discovery_topics(PROFILE, NODE))
+    assert len(published) == 6
     assert env.mqtt.published(f"homeassistant/switch/{NODE}_control_power/config")
 
 
@@ -779,3 +785,26 @@ async def test_a_read_back_does_not_change_whether_commands_are_accepted() -> No
     await asyncio.sleep(0.01)
     assert env.commands.calls == []  # still offline: rejected (K3.4)
     await env.stop()
+
+
+async def test_an_unverified_profile_clears_no_sensor() -> None:
+    """P8.7: without controls the sensors stay."""
+    unverified = replace(PROFILE, verification=Verification.UNVERIFIED)
+    env = Env(profile=unverified, with_controls=True)
+    env.start()
+    await env.online()
+    cleared = {t for t, p, _, _ in env.mqtt.publishes if p == ""}
+    assert cleared == set(control_discovery_topics(unverified, NODE))
+    assert env.mqtt.published(f"homeassistant/sensor/{NODE}_power_mode/config")[0][0] != ""
+    await env.stop()
+
+
+async def test_diagnostic_pump_readings_are_still_published(env: Env) -> None:
+    """P8.6: moving a reading to diagnostics changes its category, not whether it is published."""
+    env.start()
+    await env.online()
+    env.bridge.offer(snap(exhaust_temp=55.0, pfc_voltage=315))
+    exhaust = topics.state_topic(NODE, "sensor", "exhaust_temp")
+    await env.until(lambda: env.mqtt.published(exhaust))
+    assert env.mqtt.published(exhaust) == [("55.0", 0, False)]
+    assert env.mqtt.published(topics.state_topic(NODE, "sensor", "pfc_voltage")) == [("315", 0, False)]

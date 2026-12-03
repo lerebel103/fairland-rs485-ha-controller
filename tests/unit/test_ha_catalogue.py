@@ -7,10 +7,21 @@ from dataclasses import replace
 import pytest
 
 from app.ha import catalogue
-from app.ha.catalogue import EXCLUDED_KEYS, KEY_CLASSES, EntitySpec, build_catalogue, slug
+from app.ha.catalogue import (
+    EXCLUDED_KEYS,
+    KEY_CLASSES,
+    STANDARD_KEYS,
+    EntitySpec,
+    build_catalogue,
+    controlled_keys,
+    slug,
+)
 from app.modbus.boards import PROFILES
 from app.modbus.boards.mwh366 import PROFILE as MWH366
-from app.modbus.model import Evidence
+from app.modbus.model import Evidence, Verification
+
+# Shape tests use an unverified copy, which keeps every register as a sensor (no controls).
+U366 = replace(MWH366, verification=Verification.UNVERIFIED)
 
 TEMP = ("temperature", "°C", "measurement")
 EXPECTED: dict[str, tuple[str | None, str | None, str | None]] = {
@@ -43,7 +54,7 @@ EXPECTED: dict[str, tuple[str | None, str | None, str | None]] = {
 }
 
 
-def _by_key(profile=MWH366) -> dict[str, EntitySpec]:
+def _by_key(profile=U366) -> dict[str, EntitySpec]:
     return {e.key: e for e in build_catalogue(profile)}
 
 
@@ -89,9 +100,10 @@ def test_three_setpoints_are_sensors() -> None:
 @pytest.mark.parametrize("profile", PROFILES.values(), ids=list(PROFILES))
 def test_every_register_catalogued_or_excluded_never_both(profile) -> None:
     keys = {e.key for e in build_catalogue(profile)}
+    controlled = controlled_keys(profile)
     for register in profile.registers:
-        in_catalogue, excluded = register.key in keys, register.key in EXCLUDED_KEYS
-        assert in_catalogue != excluded, register.key
+        places = (register.key in keys, register.key in EXCLUDED_KEYS, register.key in controlled)
+        assert sum(places) == 1, register.key
     assert not set(KEY_CLASSES) & EXCLUDED_KEYS
 
 
@@ -107,9 +119,10 @@ def test_unique_keys_and_no_command_topic(profile) -> None:
 def test_disabled_by_default(profile) -> None:
     by = {e.key: e for e in build_catalogue(profile)}
     for r in profile.registers:
-        if r.key in EXCLUDED_KEYS:
+        if r.key in EXCLUDED_KEYS or r.key in controlled_keys(profile):
             continue
-        hidden = r.evidence is Evidence.COMMUNITY or r.key.startswith(("din", "out"))
+        standard = r.key in STANDARD_KEYS
+        hidden = not standard and (r.evidence is Evidence.COMMUNITY or r.key.startswith(("din", "out")))
         assert by[r.key].enabled_by_default is (not hidden), r.key
     assert by["fault_active"].enabled_by_default
 
@@ -125,7 +138,7 @@ def test_known_disabled_entities_on_mwh366() -> None:
 def test_units_from_register(profile) -> None:
     by = {e.key: e for e in build_catalogue(profile)}
     for r in profile.registers:
-        if r.key in EXCLUDED_KEYS or by[r.key].component != "sensor" or r.key in profile.value_names:
+        if r.key not in by or by[r.key].component != "sensor" or r.key in profile.value_names:
             continue
         assert by[r.key].unit == (r.unit or None), r.key
         if r.unit:
@@ -208,7 +221,7 @@ def test_settings() -> None:
 
 def test_pump_flag_only_for_pump_entities() -> None:
     for e in build_catalogue(MWH366):
-        assert e.pump == (e.category is None), e.key
+        assert e.pump == (e.category != "config" and not e.key.startswith("diag_")), e.key
 
 
 def test_unmapped_register_raises() -> None:
@@ -224,3 +237,72 @@ def test_module_exports() -> None:
     assert {"unit_id", "forced_defrost", "factory_reset", "power_off_memory", "pump_mode", "eev_superheat_heating"} <= (
         catalogue.EXCLUDED_KEYS
     )
+
+
+# ---- entity-categories (P8.6, P8.7) ---------------------------------------------------------
+
+STANDARD_PUMP = {
+    "inlet_temp",
+    "outlet_temp",
+    "ambient_temp",
+    "compressor_current",
+    "compressor_power_est",
+    "running",
+    "defrosting",
+    "fault",
+    "fault_description",
+    "fault_active",
+}
+DUPLICATES = {"power", "operating_mode", "power_mode", "target_temp_auto", "target_temp_heating", "target_temp_cooling"}
+
+
+def test_shipped_mwh366_has_exactly_the_agreed_standard_sensors() -> None:
+    """P8.6"""
+    standard = {e.key for e in build_catalogue(MWH366) if e.pump and e.category is None}
+    assert standard == STANDARD_PUMP
+
+
+def test_every_other_pump_entity_is_a_diagnostic() -> None:
+    """P8.6"""
+    for e in build_catalogue(MWH366):
+        if e.pump and e.key not in STANDARD_PUMP:
+            assert e.category == "diagnostic", e.key
+
+
+def test_duplicates_of_controls_are_not_built_on_a_writable_profile() -> None:
+    """P8.7"""
+    keys = {e.key for e in build_catalogue(MWH366)}
+    assert not keys & DUPLICATES
+    assert controlled_keys(MWH366) == DUPLICATES
+
+
+@pytest.mark.parametrize("profile", [U366, PROFILES["mwh298"]], ids=["mwh366-unverified", "mwh298"])
+def test_without_controls_the_duplicates_stay_as_standard_sensors(profile) -> None:
+    """P8.2, P8.7"""
+    by = {e.key: e for e in build_catalogue(profile)}
+    for key in DUPLICATES:
+        assert by[key].category is None and by[key].enabled_by_default, key
+    assert controlled_keys(profile) == frozenset()
+
+
+def test_outlet_temperature_is_enabled() -> None:
+    """P8.3: a standard sensor is enabled whatever its evidence."""
+    assert {e.key: e for e in build_catalogue(MWH366)}["outlet_temp"].enabled_by_default
+
+
+@pytest.mark.parametrize(
+    ("key", "enabled"),
+    [
+        ("exhaust_temp", True),
+        ("pfc_voltage", True),
+        ("compressor_speed_pct", True),
+        ("fan_speed", True),
+        ("compressor_demand", True),
+        ("supply_voltage", False),
+        ("din1", False),
+        ("auto_temp_min", False),
+    ],
+)
+def test_diagnostics_keep_their_enablement(key, enabled) -> None:
+    e = {e.key: e for e in build_catalogue(MWH366)}[key]
+    assert (e.category, e.enabled_by_default) == ("diagnostic", enabled)

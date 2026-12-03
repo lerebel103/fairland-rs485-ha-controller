@@ -98,6 +98,35 @@ EXCLUDED_KEYS: frozenset[str] = frozenset(
     }
 )
 
+# Day-to-day pump entities (change entity-categories, maintainer 2026-12-03). Every other register
+# entity is a diagnostic. The last six are only built when the profile has no control for them.
+STANDARD_KEYS: frozenset[str] = frozenset(
+    {
+        "inlet_temp",
+        "outlet_temp",
+        "ambient_temp",
+        "compressor_current",
+        "running",
+        "defrosting",
+        "power",
+        "operating_mode",
+        "power_mode",
+        "target_temp_auto",
+        "target_temp_heating",
+        "target_temp_cooling",
+    }
+)
+
+# Registers a control can show (switch, selects, numbers, climate): their sensor would repeat it.
+CONTROL_KEYS: frozenset[str] = frozenset({"power", "operating_mode", "power_mode"})
+
+
+def controlled_keys(profile: BoardProfile) -> frozenset[str]:
+    """Registers this profile shows through a control, so no sensor is built for them (P8.7)."""
+    candidates = CONTROL_KEYS | frozenset(profile.setpoint_by_operating_mode.values())
+    return frozenset(k for k in candidates if profile.has(k) and profile.may_write(k))
+
+
 _NAMES = {
     "operating_mode": "Operating mode",
     "power_mode": "Power mode",
@@ -122,7 +151,8 @@ def _register_entity(profile: BoardProfile, r: Register) -> EntitySpec:
         component = "binary_sensor"
     else:
         component = "sensor"
-    hidden = r.evidence is Evidence.COMMUNITY or r.key.startswith(("din", "out"))
+    standard = r.key in STANDARD_KEYS
+    hidden = not standard and (r.evidence is Evidence.COMMUNITY or r.key.startswith(("din", "out")))
     return EntitySpec(
         key=r.key,
         component=component,
@@ -130,7 +160,7 @@ def _register_entity(profile: BoardProfile, r: Register) -> EntitySpec:
         unit=r.unit or None if component == "sensor" and options is None else None,
         device_class=device_class,
         state_class=state_class,
-        category=None,
+        category=None if standard else "diagnostic",
         enabled_by_default=not hidden,
         options=options,
         pump=True,
@@ -155,8 +185,9 @@ def _extra(
 def build_catalogue(profile: BoardProfile) -> tuple[EntitySpec, ...]:
     """All entities for this profile. Raises ValueError for a register that is neither mapped nor excluded."""
     entities: list[EntitySpec] = []
+    controlled = controlled_keys(profile)
     for r in profile.registers:
-        if r.key in EXCLUDED_KEYS:
+        if r.key in EXCLUDED_KEYS or r.key in controlled:
             continue
         if r.key not in KEY_CLASSES:
             raise ValueError(f"{profile.key}: register '{r.key}' is neither in KEY_CLASSES nor in EXCLUDED_KEYS")

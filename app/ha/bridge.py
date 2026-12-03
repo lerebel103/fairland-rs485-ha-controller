@@ -25,7 +25,12 @@ import aiomqtt
 
 from app.ha import topics
 from app.ha.controls import ControlHandler, build_controls
-from app.ha.discovery import HOST_PATTERN, build_discovery, control_discovery_topics
+from app.ha.discovery import (
+    HOST_PATTERN,
+    build_discovery,
+    control_discovery_topics,
+    superseded_discovery_topics,
+)
 from app.ha.keys import Keys
 from app.ha.ports import PollSnapshot, SettingsPort
 from app.ha.settings import INTERVAL, SettingsHandler
@@ -390,6 +395,8 @@ class HaBridge:
         if not self._controls:  # K1.1: remove what an earlier run with a writable profile left behind
             for topic in control_discovery_topics(self._profile, self._node):
                 await self._pub(session, topic, "", retain=True)
+        for topic in superseded_discovery_topics(self._profile, self._node):  # P8.7: sensors a control replaced
+            await self._pub(session, topic, "", retain=True)
 
     async def _publish_cached(self, session: MqttSession) -> None:
         if self._cache_avail is None:

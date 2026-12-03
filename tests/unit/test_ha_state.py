@@ -29,7 +29,10 @@ from app.ha.state import (
 from app.modbus.boards import PROFILES
 from app.modbus.boards.mwh298 import PROFILE as MWH298
 from app.modbus.boards.mwh366 import PROFILE as MWH366
-from app.modbus.model import Codec
+from app.modbus.model import Codec, Verification
+
+# Keeps the power, mode and setpoint sensors, which the shipped (verified) mwh366 replaces by controls.
+U366 = replace(MWH366, verification=Verification.UNVERIFIED)
 
 NODE = "pool_heat_pump"
 FORBIDDEN = {"unavailable", "unknown", "None", ""}
@@ -102,9 +105,9 @@ def test_float_noise_is_rounded_to_register_resolution():
 
 
 def test_binary_values_are_on_off():
-    msgs = by_topic(build_state_messages(MWH366, NODE, snap({"power": True, "running": False}), DIAG))
-    assert msgs[topic(MWH366, "power")].payload == "ON"
-    assert msgs[topic(MWH366, "running")].payload == "OFF"
+    msgs = by_topic(build_state_messages(U366, NODE, snap({"power": True, "running": False}), DIAG))
+    assert msgs[topic(U366, "power")].payload == "ON"
+    assert msgs[topic(U366, "running")].payload == "OFF"
 
 
 def test_absent_values_publish_nothing():
@@ -198,7 +201,7 @@ def enum_keys(profile) -> list[str]:
 def test_enum_payload_is_slug_of_profile_name():
     from app.ha.catalogue import slug
 
-    for profile in (MWH298, MWH366):
+    for profile in (MWH298, U366):
         for key in enum_keys(profile):
             for raw, name in profile.value_names[key].items():
                 msgs = by_topic(build_state_messages(profile, NODE, snap({key: raw}), DIAG))
@@ -209,7 +212,7 @@ def test_enum_payload_is_slug_of_profile_name():
 def test_unnamed_enum_value_is_dropped_and_listed():
     from app.ha.state import unnamed_values
 
-    for profile in (MWH298, MWH366):
+    for profile in (MWH298, U366):
         for key in enum_keys(profile):
             bad = max(profile.value_names[key]) + 100
             s = snap({key: bad})

@@ -179,7 +179,7 @@ def build_state_messages(
     if snap is None:
         return messages
     for spec in build_catalogue(profile):
-        if spec.category is not None or not profile.has(spec.key):
+        if not spec.pump or not profile.has(spec.key):  # pump readings, standard or diagnostic (P8.6)
             continue
         if spec.options is not None:
             if spec.key in _ENUM_KEYS and spec.key in snap.values:

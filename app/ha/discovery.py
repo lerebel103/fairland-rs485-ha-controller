@@ -9,10 +9,10 @@ from __future__ import annotations
 from typing import Any
 
 from app.ha import topics
-from app.ha.catalogue import EntitySpec, build_catalogue
+from app.ha.catalogue import EntitySpec, build_catalogue, controlled_keys
 from app.ha.controls import CLIMATE_KEY, ControlSpec, build_controls, climate_topic_key
 from app.ha.ports import SettingsPort
-from app.modbus.model import BoardProfile
+from app.modbus.model import BoardProfile, Codec
 
 EXPIRE_FACTOR = 10
 HOST_PATTERN = r"^[A-Za-z0-9._:-]{1,253}$"
@@ -38,7 +38,7 @@ def _device(profile: BoardProfile, node: str, version: str) -> dict[str, Any]:
 
 
 def _state_topic(node: str, spec: EntitySpec) -> str:
-    if spec.category == "diagnostic":
+    if spec.category == "diagnostic" and not spec.pump:  # the app's own diagnostics; pump readings keep their topic
         return topics.diagnostic_state(node, spec.key.removeprefix("diag_"))
     return topics.state_topic(node, spec.component, spec.key)
 
@@ -146,6 +146,15 @@ def _control_payload(
         if spec.unit is not None:
             p["unit_of_measurement"] = spec.unit
     return p
+
+
+def superseded_discovery_topics(profile: BoardProfile, node: str) -> list[str]:
+    """Discovery topics of the sensors a control replaces on this profile, to be cleared (P8.7)."""
+    out = []
+    for key in sorted(controlled_keys(profile)):
+        component = "binary_sensor" if profile.register(key).codec is Codec.BOOL else "sensor"
+        out.append(topics.discovery_topic(component, node, key))
+    return out
 
 
 def control_discovery_topics(profile: BoardProfile, node: str) -> list[str]:
