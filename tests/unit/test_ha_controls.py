@@ -112,7 +112,8 @@ def send(handler: ControlHandler, key: str, payload: bytes | str, retain: bool =
 
 def test_command_topics_are_the_allowed_controls():
     handler, _ = make()
-    assert handler.command_topics == tuple(sorted(topics.control_command(NODE, k) for k in STATE))
+    climate = [topics.control_command(NODE, f"climate/{f}") for f in ("mode", "temperature", "preset")]
+    assert handler.command_topics == tuple(sorted([*(topics.control_command(NODE, k) for k in STATE), *climate]))
     unverified, _ = make(profile=UNVERIFIED_366)
     assert unverified.command_topics == ()
 
@@ -313,3 +314,129 @@ def test_each_recurring_control_path_logs_once(caplog: pytest.LogCaptureFixture)
             send(handler, "power", "OFF", retain=True)  # retained
             handler.handle("fairland/x/control/y/set", b"1", False)  # unknown
     assert len([r for r in caplog.records if r.name == "app.ha.controls"]) == 3
+
+
+# ---- climate (K5) ---------------------------------------------------------------------------
+
+
+def climate(handler: ControlHandler, field: str, payload: bytes | str, retain: bool = False):
+    data = payload.encode() if isinstance(payload, str) else payload
+    return handler.handle(topics.control_command(NODE, f"climate/{field}"), data, retain)
+
+
+def test_hvac_off_queues_power_false() -> None:
+    handler, commands = make()
+    assert climate(handler, "mode", "off") == []
+    assert commands.calls == [("power", False)]
+
+
+@pytest.mark.parametrize(("payload", "raw"), [("auto", 0), ("heat", 1), ("cool", 2)])
+def test_hvac_mode_with_the_pump_on_queues_only_the_operating_mode(payload: str, raw: int) -> None:
+    handler, commands = make()
+    climate(handler, "mode", payload)
+    assert commands.calls == [("operating_mode", raw)]
+
+
+def test_hvac_mode_with_the_pump_off_queues_power_first() -> None:
+    handler, commands = make()
+    handler.observe({"power": False}, True)
+    climate(handler, "mode", "cool")
+    assert commands.calls == [("power", True), ("operating_mode", 2)]
+
+
+def test_hvac_mode_with_unknown_power_queues_power_first() -> None:
+    commands = FakeCommands()
+    handler = ControlHandler(MWH366, NODE, commands)
+    handler.observe({}, True)
+    climate(handler, "mode", "heat")
+    assert commands.calls == [("power", True), ("operating_mode", 1)]
+
+
+@pytest.mark.parametrize("payload", ["", "OFF", "heating", "dry", "fan_only", "Heat", "1"])
+def test_invalid_hvac_mode_is_rejected_and_state_echoed(payload: str) -> None:
+    handler, commands = make()
+    replies = climate(handler, "mode", payload)
+    assert commands.calls == []
+    assert {m.topic.rsplit("/", 2)[-2]: m.payload for m in replies} == {
+        "mode": "heat",
+        "temperature": "28.0",
+        "preset": "smart",
+    }
+
+
+@pytest.mark.parametrize(
+    ("mode", "key"), [(0, "target_temp_auto"), (1, "target_temp_heating"), (2, "target_temp_cooling")]
+)
+def test_temperature_writes_the_setpoint_of_the_current_operating_mode(mode: int, key: str) -> None:
+    handler, commands = make()
+    handler.observe({"operating_mode": mode}, True)
+    assert climate(handler, "temperature", "26") == []
+    assert commands.calls == [(key, 26.0)]
+
+
+@pytest.mark.parametrize("payload", ["17", "41", "28.5", "nan", "inf", "-1", "1e1", ""])
+def test_temperature_outside_the_active_setpoint_is_rejected(payload: str) -> None:
+    handler, commands = make()  # heating: 18 to 40, step 1
+    climate(handler, "temperature", payload)
+    assert commands.calls == []
+
+
+def test_temperature_range_follows_the_active_setpoint() -> None:
+    handler, commands = make()
+    handler.observe({"operating_mode": 2}, True)  # cooling: 12 to 30
+    climate(handler, "temperature", "35")
+    climate(handler, "temperature", "13")
+    assert commands.calls == [("target_temp_cooling", 13.0)]
+
+
+def test_temperature_with_an_unknown_operating_mode_is_rejected() -> None:
+    commands = FakeCommands()
+    handler = ControlHandler(MWH366, NODE, commands)
+    handler.observe({"power": True}, True)
+    assert climate(handler, "temperature", "26") == []
+    handler.observe({"operating_mode": 9}, True)
+    climate(handler, "temperature", "26")
+    assert commands.calls == []
+
+
+@pytest.mark.parametrize(("payload", "raw"), [("smart", 0), ("silence", 1), ("super_silence", 2), ("turbo", 3)])
+def test_preset_queues_the_power_mode(payload: str, raw: int) -> None:
+    handler, commands = make()
+    climate(handler, "preset", payload)
+    assert commands.calls == [("power_mode", raw)]
+
+
+@pytest.mark.parametrize("payload", ["none", "eco", "Turbo", ""])
+def test_unknown_preset_is_rejected(payload: str) -> None:
+    handler, commands = make()
+    climate(handler, "preset", payload)
+    assert commands.calls == []
+
+
+def test_climate_commands_are_ignored_retained_offline_or_when_full() -> None:
+    handler, commands = make()
+    assert climate(handler, "mode", "off", retain=True) != []
+    offline, off_commands = make(online=False)
+    assert climate(offline, "mode", "off") != []
+    full, full_commands = make(reject=True)
+    assert climate(full, "preset", "turbo") != []
+    assert commands.calls == off_commands.calls == full_commands.calls == []
+
+
+def test_climate_second_gate_checks_every_key_of_the_command() -> None:
+    handler, commands = make()
+    handler.observe({"power": False}, True)
+    handler._profile = _without(MWH366, "operating_mode")
+    climate(handler, "mode", "heat")
+    assert commands.calls == []  # nothing, not even the power write
+
+
+def test_a_profile_without_a_climate_has_no_climate_topics() -> None:
+    handler, _ = make(profile=_without(MWH366, "power_mode"))
+    assert not any("/climate/" in t for t in handler.command_topics)
+
+
+def test_climate_spec_carries_presets_and_the_widest_range() -> None:
+    spec = _by_key(build_controls(MWH366))["climate"]
+    assert spec.options == ("smart", "silence", "super_silence", "turbo")
+    assert (spec.minimum, spec.maximum, spec.step, spec.unit) == (12.0, 40.0, 1.0, "°C")

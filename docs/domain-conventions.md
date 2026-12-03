@@ -38,7 +38,9 @@ Built in `app/ha/`; not yet verified against a real Home Assistant or the pump. 
 - **Entity ids.** Discovery sets `default_entity_id` as `<component>.<node>_<key>`, with `unique_id` `fairland_<node>_<key>`. `object_id` is not used: Home Assistant 2026.4 ignores it.
 - **Disabled by default.** The `din*` and `out*` bits and registers whose evidence is community only.
 - **Fault.** The fault sensor shows the lowest-address active code exactly as the pump's display writes it (`E3`, `Eb`), or `none`. The fault description sensor shows the short name of every active fault, lowest address first, joined with commas (`no flow`), or `No fault`. The fault sensor's attributes list every active fault (code, address, kind, description). Nothing about faults is published for a pass that did not read the fault block.
-- **Settings.** Gateway host, gateway port and poll interval are `text` and `number` (box) entities in the `config` category. All pump entities are read-only.
+- **Settings.** Gateway host, gateway port and poll interval are `text` and `number` (box) entities in the `config` category. 
+- **Pump entities.** Sensors, binary sensors and diagnostics are read-only.
+- **Controls.** Only for keys the selected profile may write (`BoardProfile.may_write`), so none while a profile is unverified. A `switch` for power, `select` for operating mode and power mode (option slugs as above), a `number` (box, 1 °C step) per setpoint, and one `climate` entity when power, operating mode, power mode and every setpoint are allowed. Commands go to `fairland/<node>/control/<key>/set` (climate: `control/climate/mode|temperature|preset/set`), are never retained, and a retained one is ignored. `ON`/`OFF` only for the switch. Control state is on `control/<key>/state` and comes from the next poll's read-back, never from the command; there is no optimistic state. Climate hvac modes are `off` (power false), `auto`, `heat`, `cool`; target temperature is the setpoint for the current operating mode; current temperature is `inlet_temp`; presets are the four power modes.
 ## Modbus
 
 - Addresses are zero-based protocol addresses, as written in the vendor table.

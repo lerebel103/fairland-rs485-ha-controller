@@ -10,7 +10,7 @@ from typing import Any
 
 from app.ha import topics
 from app.ha.catalogue import EntitySpec, build_catalogue
-from app.ha.controls import CLIMATE_KEY, ControlSpec, build_controls
+from app.ha.controls import CLIMATE_KEY, ControlSpec, build_controls, climate_topic_key
 from app.ha.ports import SettingsPort
 from app.modbus.model import BoardProfile
 
@@ -90,19 +90,49 @@ def control_entity_key(spec: ControlSpec) -> str:
     return spec.key if spec.component == "climate" else f"control_{spec.key}"
 
 
-def _control_payload(spec: ControlSpec, node: str, origin: dict[str, str], device: dict[str, Any]) -> dict[str, Any]:
+def _climate_payload(spec: ControlSpec, node: str, p: dict[str, Any], profile: BoardProfile) -> None:
+    """Climate fields (spec K5). Min and max cover every setpoint; the handler checks the active one."""
+
+    def command(field: str) -> str:
+        return topics.control_command(node, climate_topic_key(field))
+
+    def state(field: str) -> str:
+        return topics.control_state(node, climate_topic_key(field))
+
+    p["modes"] = ["off", "auto", "heat", "cool"]
+    p["mode_command_topic"] = command("mode")
+    p["mode_state_topic"] = state("mode")
+    p["temperature_command_topic"] = command("temperature")
+    p["temperature_state_topic"] = state("temperature")
+    p["preset_modes"] = list(spec.options or ())
+    p["preset_mode_command_topic"] = command("preset")
+    p["preset_mode_state_topic"] = state("preset")
+    if profile.has("inlet_temp"):
+        p["current_temperature_topic"] = state("current_temperature")
+    p["temperature_unit"] = "C"
+    p["min_temp"] = spec.minimum
+    p["max_temp"] = spec.maximum
+    p["temp_step"] = spec.step
+
+
+def _control_payload(
+    spec: ControlSpec, node: str, origin: dict[str, str], device: dict[str, Any], profile: BoardProfile
+) -> dict[str, Any]:
     entity = control_entity_key(spec)
     p: dict[str, Any] = {
         "name": spec.name,
         "unique_id": topics.unique_id(node, entity),
         "default_entity_id": topics.default_entity_id(spec.component, node, entity),
-        "state_topic": topics.control_state(node, spec.key),
-        "command_topic": topics.control_command(node, spec.key),
         "origin": origin,
         "device": device,
         "availability": [{"topic": topics.app_availability(node)}, {"topic": topics.pump_availability(node)}],
         "availability_mode": "all",
     }
+    if spec.component == "climate":
+        _climate_payload(spec, node, p, profile)
+        return p
+    p["state_topic"] = topics.control_state(node, spec.key)
+    p["command_topic"] = topics.control_command(node, spec.key)
     if spec.component == "switch":
         p["payload_on"] = "ON"
         p["payload_off"] = "OFF"
@@ -142,13 +172,11 @@ def build_discovery(
         (topics.discovery_topic(spec.component, node, spec.key), _payload(spec, node, interval_s, origin, device))
         for spec in build_catalogue(profile)
     ]
-    # switch, select and number controls; the climate entity is not built here.
     entries += [
         (
             topics.discovery_topic(spec.component, node, control_entity_key(spec)),
-            _control_payload(spec, node, origin, device),
+            _control_payload(spec, node, origin, device, profile),
         )
         for spec in build_controls(profile)
-        if spec.component != "climate"
     ]
     return entries

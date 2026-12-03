@@ -22,6 +22,7 @@ if TYPE_CHECKING:
     from app.ha.controls import ControlSpec
 
 PUMP_OFFLINE_AFTER = 3
+HVAC_MODES = {"auto": "auto", "heating": "heat", "cooling": "cool"}  # operating mode slug -> hvac mode
 
 
 @dataclass(frozen=True, slots=True)
@@ -211,16 +212,43 @@ def build_state_messages(
     return messages
 
 
+def _climate_messages(profile: BoardProfile, node: str, values: Mapping[str, float | int | bool]) -> list[Message]:
+    """Hvac mode, target and current temperature and preset of the climate entity (spec K5.1)."""
+
+    def msg(field: str, payload: str) -> Message:
+        return Message(topics.control_state(node, f"climate/{field}"), payload, False)
+
+    out: list[Message] = []
+    mode_raw = values.get("operating_mode")
+    power = values.get("power")
+    if power is not None:
+        name = _enum_payload(profile, "operating_mode", mode_raw) if mode_raw is not None else None
+        hvac = HVAC_MODES.get(name or "") if power else "off"
+        if hvac:
+            out.append(msg("mode", hvac))
+    setpoint = profile.setpoint_by_operating_mode.get(mode_raw) if isinstance(mode_raw, int) else None
+    if setpoint is not None and setpoint in values and (text := _number(values[setpoint], 1)):
+        out.append(msg("temperature", text))
+    if "power_mode" in values and (preset := _enum_payload(profile, "power_mode", values["power_mode"])):
+        out.append(msg("preset", preset))
+    if "inlet_temp" in values and (text := _number(values["inlet_temp"], 1)):
+        out.append(msg("current_temperature", text))
+    return out
+
+
 def control_state_messages(
     profile: BoardProfile, node: str, values: Mapping[str, float | int | bool], specs: tuple[ControlSpec, ...]
 ) -> list[Message]:
-    """State of the switch, select and number controls, only for values present in `values` (spec K3).
+    """State of the switch, select, number and climate controls, only for values present in `values` (spec K3).
 
     The state is always what the pump reported on a poll, never what was commanded. Not retained.
     """
     out: list[Message] = []
     for spec in specs:
-        if spec.component == "climate" or spec.key not in values:
+        if spec.component == "climate":
+            out += _climate_messages(profile, node, values)
+            continue
+        if spec.key not in values:
             continue
         value = values[spec.key]
         payload: str | None

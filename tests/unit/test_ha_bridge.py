@@ -593,7 +593,8 @@ CONTROL_KEYS = (
     "target_temp_heating",
     "target_temp_cooling",
 )
-CONTROL_TOPICS = [topics.control_command(NODE, k) for k in CONTROL_KEYS]
+CLIMATE_TOPICS = [topics.control_command(NODE, f"climate/{f}") for f in ("mode", "temperature", "preset")]
+CONTROL_TOPICS = [topics.control_command(NODE, k) for k in CONTROL_KEYS] + CLIMATE_TOPICS
 STATE = {"power": True, "operating_mode": 1, "power_mode": 0, "target_temp_heating": 28.0}
 
 
@@ -675,4 +676,21 @@ async def test_birth_message_republishes_control_discovery_and_state() -> None:
     env.mqtt.inject(topics.HA_STATUS_TOPIC, "online")
     await env.until(lambda: len(env.mqtt.published(topic)) > before)
     await env.until(lambda: len(env.mqtt.published(topics.control_state(NODE, "power"))) >= 2)
+    await env.stop()
+
+
+async def test_climate_is_discovered_published_and_commanded() -> None:
+    env = Env(with_controls=True)
+    env.start()
+    await env.online()
+    env.bridge.offer(snap(**STATE))
+    mode = topics.control_state(NODE, "climate/mode")
+    await env.until(lambda: env.mqtt.published(mode))
+    assert env.mqtt.published(mode) == [("heat", 0, False)]
+    assert env.mqtt.published(topics.control_state(NODE, "climate/preset")) == [("smart", 0, False)]
+    assert env.mqtt.published(f"homeassistant/climate/{NODE}_climate/config")
+    env.mqtt.inject(topics.control_command(NODE, "climate/mode"), "cool")
+    env.mqtt.inject(topics.control_command(NODE, "climate/temperature"), "30")
+    await env.until(lambda: len(env.commands.calls) >= 2)
+    assert env.commands.calls == [("operating_mode", 2), ("target_temp_heating", 30.0)]
     await env.stop()

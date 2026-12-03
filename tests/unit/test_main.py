@@ -4,6 +4,7 @@ import asyncio
 import logging
 import signal
 from datetime import UTC, datetime
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -262,6 +263,7 @@ class FakeClient:
         self.closed = 0
         self.events = events if events is not None else []
         self.reconnects = []
+        self.writes = []
 
     def close(self):
         self.closed += 1
@@ -270,6 +272,10 @@ class FakeClient:
 
     async def reconnect(self, host, port):
         self.reconnects.append((host, port))
+
+    async def write(self, key, value):
+        self.writes.append((key, value))
+        return SimpleNamespace(key=key, status="confirmed", exception_code=None)
 
     async def poll(self):
         if self.fail:
@@ -288,15 +294,17 @@ class FakeBridge:
     instances: list = []
     events: list = []
 
-    def __init__(self, profile, node, version, broker, connector, handler, settings):
+    def __init__(self, profile, node, version, broker, connector, handler, settings, control_handler=None):
         self.profile, self.node, self.version, self.broker = profile, node, version, broker
-        self.handler, self.settings = handler, settings
+        self.handler, self.settings, self.control_handler = handler, settings, control_handler
         self.offered = []
         self.shutdowns = 0
         FakeBridge.instances.append(self)
 
     def offer(self, snapshot):
         self.offered.append(snapshot)
+        if self.control_handler is not None:  # as the real bridge does
+            self.control_handler.observe(snapshot.values, snapshot.blocks_ok >= 1)
 
     async def run(self):
         await asyncio.Event().wait()
@@ -422,3 +430,95 @@ async def test_a_bridge_that_crashes_is_reported_not_silent(tmp_path, monkeypatc
         result = await run_controller(tmp_path, monkeypatch, FakeClient(), lambda b: b.offered)
     assert result == 0
     assert "Home Assistant bridge stopped with an error: RuntimeError: discovery blew up" in caplog.text
+
+
+# ---- controls (spec K1.1, K3.1, K7) ---------------------------------------------------------
+
+
+async def test_an_unverified_profile_subscribes_no_control_topic(tmp_path, monkeypatch):
+    await run_controller(tmp_path, monkeypatch, FakeClient(), lambda b: True, board="mwh298")
+    assert FakeBridge.instances[0].control_handler.command_topics == ()
+
+
+async def test_a_valid_command_reaches_the_poll_loop_and_the_client(tmp_path, monkeypatch):
+    client = FakeClient()
+    sent = []
+
+    async def drive(bridge):
+        handler = bridge.control_handler
+        while not bridge.offered:
+            await asyncio.sleep(0)
+        assert handler.command_topics
+        sent.append(handler.handle(f"fairland/{bridge.node}/control/power/set", b"OFF", False))
+
+    real_run = FakeBridge.run
+
+    async def run_and_drive(self):
+        asyncio.get_running_loop().create_task(drive(self))
+        await real_run(self)
+
+    monkeypatch.setattr(FakeBridge, "run", run_and_drive)
+    assert await run_controller(tmp_path, monkeypatch, client, lambda b: client.writes) == 0
+    assert client.writes == [("power", False)]
+    assert sent == [[]]
+
+
+def test_a_full_queue_is_a_rejected_command():
+    from app.control.poll_loop import QueueFullError
+    from app.ha.ports import CommandRejectedError
+    from app.main import PollLoopCommands
+
+    class Full:
+        def enqueue_command(self, key, value):
+            raise QueueFullError("full")
+
+    with pytest.raises(CommandRejectedError):
+        PollLoopCommands(Full()).enqueue("power", True)
+
+
+def _states(result):
+    from dataclasses import replace
+
+    from app.state import AppState, ConnectionState, ControlSettings, LastWrite
+
+    base = AppState(
+        poll_snapshot=None,
+        settings=ControlSettings(poll_interval_s=5, heating_target_c=28.0, cooling_target_c=24.0),
+        connection_state=ConnectionState.DISCONNECTED,
+        last_write=None,
+        updated_at=NOW,
+    )
+    return base, replace(base, last_write=LastWrite("power_mode", 3, result, NOW))
+
+
+class _Bridge:
+    def offer(self, snapshot):
+        raise AssertionError("no snapshot expected")
+
+
+@pytest.mark.parametrize("result", ["mismatch", "failed"])
+def test_a_failed_write_logs_one_warning_and_repeats_stay_bounded(result, caplog):
+    from dataclasses import replace
+
+    from app.main import feed_bridge
+
+    callback = feed_bridge(_Bridge(), M366, TimedClient(object()))
+    old, new = _states(result)
+    with caplog.at_level(logging.INFO):
+        callback(old, new)
+        for _ in range(50):
+            callback(new, replace(new, last_write=replace(new.last_write)))
+    lines = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert len(lines) == 1
+    assert lines[0].getMessage() == f"write to power_mode ended {result}"
+    assert "3" not in lines[0].getMessage()
+
+
+def test_a_confirmed_write_logs_nothing_above_info(caplog):
+    from app.main import feed_bridge
+
+    callback = feed_bridge(_Bridge(), M366, TimedClient(object()))
+    old, new = _states("confirmed")
+    with caplog.at_level(logging.INFO):
+        callback(old, new)
+    assert [r for r in caplog.records if r.levelno > logging.INFO] == []

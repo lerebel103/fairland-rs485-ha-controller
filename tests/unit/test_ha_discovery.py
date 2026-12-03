@@ -41,7 +41,7 @@ def entries():
 
 def test_one_payload_per_entity_on_discovery_topic(entries):
     specs = list(build_catalogue(MWH366))
-    controls = {f"control_{c.key}" for c in build_controls(MWH366) if c.component != "climate"}
+    controls = {c.key if c.component == "climate" else f"control_{c.key}" for c in build_controls(MWH366)}
     assert set(entries) == {s.key for s in specs} | controls
     for spec in specs:
         topic, _ = entries[spec.key]
@@ -57,12 +57,12 @@ def test_common_fields_and_no_object_id(profile):
         assert "object_id" not in p
         assert p["unique_id"].startswith(f"fairland_{NODE}_")
         component, _, entity = p["default_entity_id"].partition(".")
-        assert component in ("sensor", "binary_sensor", "text", "number", "switch", "select")
+        assert component in ("sensor", "binary_sensor", "text", "number", "switch", "select", "climate")
         assert entity == p["unique_id"].removeprefix("fairland_")
         assert p["origin"]["name"]
         assert p["origin"]["sw_version"] == VERSION
         assert p["name"]
-        assert p["state_topic"]
+        assert p["state_topic"] if component != "climate" else p["mode_state_topic"]
         devices.append(p["device"])
         json.dumps(p)  # serialisable
     assert all(d == devices[0] for d in devices)
@@ -313,3 +313,31 @@ def test_control_discovery_topics_cover_every_possible_control():
     assert discovered <= found
     assert f"homeassistant/climate/{NODE}_climate/config" in found
     assert len(found) == 7
+
+
+def test_climate_discovery_maps_the_registers():
+    topic, p = by_key()["climate"]
+    assert topic == f"homeassistant/climate/{NODE}_climate/config"
+    base = f"fairland/{NODE}/control/climate"
+    assert p["modes"] == ["off", "auto", "heat", "cool"]
+    assert p["preset_modes"] == ["smart", "silence", "super_silence", "turbo"]
+    assert p["mode_command_topic"] == f"{base}/mode/set" and p["mode_state_topic"] == f"{base}/mode/state"
+    assert p["temperature_command_topic"] == f"{base}/temperature/set"
+    assert p["temperature_state_topic"] == f"{base}/temperature/state"
+    assert p["preset_mode_command_topic"] == f"{base}/preset/set"
+    assert p["preset_mode_state_topic"] == f"{base}/preset/state"
+    assert p["current_temperature_topic"] == f"{base}/current_temperature/state"
+    assert (p["min_temp"], p["max_temp"], p["temp_step"], p["temperature_unit"]) == (12.0, 40.0, 1.0, "C")
+    assert p["availability_mode"] == "all" and len(p["availability"]) == 2
+    assert "retain" not in p
+    assert "command_topic" not in p and "state_topic" not in p
+
+
+def test_climate_without_an_inlet_temperature_register_has_no_current_temperature():
+    registers = tuple(r for r in MWH366.registers if r.key != "inlet_temp")
+    p = by_key(replace(MWH366, registers=registers))["climate"][1]
+    assert "current_temperature_topic" not in p
+
+
+def test_no_climate_for_an_unverified_profile():
+    assert "climate" not in by_key(replace(MWH366, verification=Verification.UNVERIFIED))

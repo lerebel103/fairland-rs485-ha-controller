@@ -465,6 +465,9 @@ def test_control_state_payloads_follow_the_snapshot():
         {"power": True, "operating_mode": 1, "power_mode": 3, "target_temp_heating": 28.0, "target_temp_auto": 25.5}
     )
     expected = {
+        topics.control_state(NODE, "climate/mode"): "heat",
+        topics.control_state(NODE, "climate/temperature"): "28.0",
+        topics.control_state(NODE, "climate/preset"): "turbo",
         topics.control_state(NODE, "power"): "ON",
         topics.control_state(NODE, "operating_mode"): "heating",
         topics.control_state(NODE, "power_mode"): "turbo",
@@ -476,7 +479,10 @@ def test_control_state_payloads_follow_the_snapshot():
 
 def test_control_state_is_only_published_for_values_present():
     assert _control_states({}) == {}
-    assert set(_control_states({"power": False})) == {topics.control_state(NODE, "power")}
+    assert set(_control_states({"power": False})) == {
+        topics.control_state(NODE, "power"),
+        topics.control_state(NODE, "climate/mode"),
+    }
     assert _control_states({"power": False})[topics.control_state(NODE, "power")][0] == "OFF"
 
 
@@ -486,3 +492,48 @@ def test_control_state_drops_unnamed_enum_and_non_finite_numbers():
 
 def test_unverified_profile_has_no_control_state():
     assert control_state_messages(MWH366, NODE, {"power": True}, ()) == []
+
+
+def _climate(values: dict) -> dict[str, str]:
+    prefix = f"fairland/{NODE}/control/climate/"
+    states = _control_states(values)
+    return {t.removeprefix(prefix).removesuffix("/state"): p for t, (p, _) in states.items() if t.startswith(prefix)}
+
+
+def test_climate_state_follows_the_snapshot():
+    values = {
+        "power": True,
+        "operating_mode": 2,
+        "power_mode": 1,
+        "target_temp_heating": 28.0,
+        "target_temp_cooling": 22.5,
+        "inlet_temp": 24.0,
+    }
+    assert _climate(values) == {
+        "mode": "cool",
+        "temperature": "22.5",
+        "preset": "silence",
+        "current_temperature": "24.0",
+    }
+
+
+@pytest.mark.parametrize(("raw", "hvac"), [(0, "auto"), (1, "heat"), (2, "cool")])
+def test_climate_mode_comes_from_the_operating_mode_when_on(raw: int, hvac: str):
+    assert _climate({"power": True, "operating_mode": raw})["mode"] == hvac
+
+
+def test_climate_mode_is_off_when_the_pump_is_off():
+    assert _climate({"power": False, "operating_mode": 1})["mode"] == "off"
+
+
+def test_climate_publishes_only_what_is_known():
+    assert _climate({}) == {}
+    assert _climate({"power": True}) == {}  # on, but the mode is not known
+    assert _climate({"operating_mode": 1}) == {}  # no setpoint value yet
+    assert _climate({"power_mode": 99, "operating_mode": 9, "target_temp_heating": 28.0}) == {}
+    assert _climate({"inlet_temp": math.nan}) == {}
+
+
+def test_climate_state_is_not_retained():
+    messages = control_state_messages(MWH366, NODE, {"power": False}, build_controls(MWH366))
+    assert all(not m.retain for m in messages)
