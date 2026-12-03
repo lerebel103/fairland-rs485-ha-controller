@@ -9,3 +9,4 @@
 
   Covers L5.1, L5.3 to L5.5. Verify: `uv run pytest tests/unit/test_poll_loop.py -q`, `make check`.
 - [x] 1.2 Correct `docs/design-decisions.md` (poll interval). Verify: `make check`, `npx -y @fission-ai/openspec@latest validate poll-schedule --strict`.
+- [x] 1.3 Safety review fixes: re-plan `next_start` after every wake (a change during a command write was lost); tests for a change during a poll (L5.1), during a command write, a setpoint-only update (L5.5) and a raising poll that overruns; note continuous-polling command latency in `docs/design-decisions.md`. Verify: `make check`.

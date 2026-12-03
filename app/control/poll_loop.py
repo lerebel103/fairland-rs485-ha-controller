@@ -124,12 +124,13 @@ class PollLoop:
                     woken = await self._idle_wait(remaining)
                     if woken == _COMMANDS:
                         await self._apply_commands(next_start)
-                    elif woken == _RESCHEDULE:  # the interval changed: due one new interval after the last start
-                        next_start = self._cycle_start + self._poll_interval_s
-                    else:
+                    elif woken != _RESCHEDULE:
                         break
                     if self._shutdown:
                         break
+                    # Re-plan from the last start after every wake, so an interval changed while a
+                    # command was being written is not lost (L5.3).
+                    next_start = self._cycle_start + self._poll_interval_s
 
                 # Recheck shutdown after sleep (P10.1)
                 if self._shutdown:

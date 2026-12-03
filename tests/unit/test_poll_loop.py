@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import logging
+from dataclasses import replace
 from datetime import UTC, datetime
 from unittest.mock import AsyncMock, MagicMock, Mock
 
@@ -1008,3 +1009,108 @@ class TestStartToStart:
 
 async def started_scheduled(config, poll_s, interval=10.0):
     return await scheduled(config, poll_s, interval)
+
+
+class ChangesIntervalDuringPoll(SlowPollClient):
+    """Calls the loop's config callback from inside a poll, as a Home Assistant change would."""
+
+    def __init__(self, clock, poll_s, config, new_interval):
+        super().__init__(clock, poll_s)
+        self.loop = None
+        self._config, self._new = config, new_interval
+
+    async def poll(self):
+        result = await super().poll()
+        if len(self.poll_starts) == 1:
+            self.loop._on_config_update(self._config, with_interval(self._config, self._new))
+        return result
+
+
+async def _with_change_during_poll(config, poll_s, new_interval):
+    clock, sleeper = Clock(), Sleeper()
+    client = ChangesIntervalDuringPoll(clock, poll_s, config, new_interval)
+    loop = make_loop(client, with_interval(config, 10.0), sleep_fn=sleeper, monotonic=clock)
+    client.loop = loop
+    task = asyncio.create_task(loop.run())
+    return loop, client, sleeper, clock, task
+
+
+class TestStartToStartReview:
+    """Safety review of poll-schedule: L5.1, the lost reschedule, L5.5 and a raising overrun."""
+
+    async def test_a_change_during_a_poll_counts_from_that_poll_start(self, config):
+        """L5.1: 10 s to 5 s during a 1.5 s poll: the next wait is 3.5 s."""
+        loop, client, sleeper, clock, task = await _with_change_during_poll(config, 1.5, 5.0)
+        await until(lambda: len(sleeper.calls) == 1)
+        release_and_advance(sleeper, clock)
+        await until(lambda: len(sleeper.calls) == 2)
+        assert sleeper.calls[1] == pytest.approx(3.5)
+        await finish(loop, task)
+
+    async def test_a_change_during_a_long_poll_polls_again_at_once(self, config):
+        """L5.1: 10 s to 5 s during a 7 s poll: the next poll is already due."""
+        loop, client, sleeper, clock, task = await _with_change_during_poll(config, [7.0, 0.0, 0.0], 5.0)
+        await until(lambda: len(sleeper.calls) == 1)
+        release_and_advance(sleeper, clock)
+        await until(lambda: client.polls >= 2)
+        first, second = client.poll_starts[:2]
+        assert second - first == pytest.approx(7.0)
+        await finish(loop, task)
+
+    async def test_an_interval_change_during_a_command_write_is_not_lost(self, config):
+        """L5.3: the change arrives while a command between polls is being written."""
+
+        class WriteChangesInterval(SlowPollClient):
+            async def write(self, key, value):
+                loop._on_config_update(config, with_interval(config, 5.0))
+                return await super().write(key, value)
+
+        clock, sleeper = Clock(), Sleeper()
+        client = WriteChangesInterval(clock, 0.0)
+        loop = make_loop(client, with_interval(config, 10.0), sleep_fn=sleeper, monotonic=clock)
+        task = asyncio.create_task(loop.run())
+        await until(lambda: len(sleeper.calls) == 1)
+        release_and_advance(sleeper, clock)
+        await until(lambda: client.polls == 1 and len(sleeper.calls) == 2)
+        clock.now += 1.0
+        loop.enqueue_command("power_mode", 1)
+        await until(lambda: len(sleeper.calls) == 3)
+        assert sleeper.calls[2] == pytest.approx(4.0)  # 5 s from the poll start, 1 s already gone
+        await finish(loop, task)
+
+    async def test_a_setpoint_only_update_leaves_the_wait_running(self, config):
+        """L5.5: a config change that keeps the interval does not end or restart the wait."""
+        loop, client, sleeper, clock, task = await started_scheduled(config, poll_s=0.0)
+        await until(lambda: len(sleeper.calls) == 1)
+        changed = replace(config, control=replace(config.control, heating_target_c=30.0))
+        loop._on_config_update(config, changed)
+        await asyncio.sleep(0.01)
+        assert len(sleeper.calls) == 1 and client.polls == 0
+        assert not sleeper._current.is_set()  # the original wait is still pending
+        await finish(loop, task)
+
+    async def test_a_raising_poll_that_overruns_polls_once_more_at_once_without_replaying_writes(self, config):
+        """Safety review finding 5."""
+
+        class RaisingSlowPoll(SlowPollClient):
+            async def poll(self):
+                self.poll_starts.append(self._clock.now)
+                self.polls += 1
+                if self.polls == 1:
+                    self._clock.now += 12.0
+                    raise RuntimeError("bus error")
+                return self.snapshot
+
+        clock, sleeper = Clock(), Sleeper()
+        client = RaisingSlowPoll(clock, 0.0)
+        loop = make_loop(client, with_interval(config, 10.0), sleep_fn=sleeper, monotonic=clock)
+        task = asyncio.create_task(loop.run())
+        await until(lambda: len(sleeper.calls) == 1)
+        release_and_advance(sleeper, clock)
+        await until(lambda: client.polls == 2)
+        first, second = client.poll_starts
+        assert second - first == pytest.approx(12.0)
+        await until(lambda: len(sleeper.calls) == 2)
+        assert sleeper.calls[1] == pytest.approx(10.0)
+        assert client.writes == []
+        await finish(loop, task)
