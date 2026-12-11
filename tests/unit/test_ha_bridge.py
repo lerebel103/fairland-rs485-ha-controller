@@ -42,8 +42,9 @@ BROKER = BrokerConfig("broker.local", 1883, "user", "s3cret-pw")
 AVAIL = topics.app_availability(NODE)
 PUMP_AVAIL = topics.pump_availability(NODE)
 INLET = topics.state_topic(NODE, "sensor", "inlet_temp")
-COMMANDS = [topics.setting_command(NODE, k) for k in ("gateway_host", "gateway_port", "poll_interval")]
-SETTING_STATES = [topics.setting_state(NODE, k) for k in ("gateway_host", "gateway_port", "poll_interval")]
+SETTING_KEYS = ("gateway_host", "gateway_port", "poll_interval", "modbus_timeout", "modbus_retries")
+COMMANDS = [topics.setting_command(NODE, k) for k in SETTING_KEYS]
+SETTING_STATES = [topics.setting_state(NODE, k) for k in SETTING_KEYS]
 
 
 def snap(inlet: float = 20.0, ok: int = 1, **extra: float | int) -> PollSnapshot:
@@ -133,7 +134,7 @@ async def test_startup_order_and_online_last(env: Env) -> None:
     n = len(disc)
     assert [e[1] for e in events[:n]] == disc
     assert all(e[0] == "publish" and e[3] == 1 and e[4] is True for e in events[:n])
-    assert [e[1] for e in events[n : n + 3]] == SETTING_STATES
+    assert [e[1] for e in events[n : n + 5]] == SETTING_STATES
     assert all(e[4] is True and e[3] == 1 for e in events[n : n + 3])
     subs = [e for e in events if e[0] == "subscribe"]
     assert {e[1] for e in subs} == {*COMMANDS, topics.HA_STATUS_TOPIC}
@@ -842,3 +843,19 @@ async def test_a_paused_replay_does_not_overwrite_a_newer_snapshot(env: Env) -> 
     gate.set()
     await asyncio.gather(replay, newer)
     assert sent[-1][1] == "25.0"
+
+
+async def test_timeout_and_retries_commands_are_subscribed_and_routed_to_the_handler(env: Env) -> None:
+    """S5.2, S9.1"""
+    env.start()
+    await env.online()
+    assert COMMANDS[3] in {e[1] for e in env.mqtt.events if e[0] == "subscribe"}
+    assert COMMANDS[4] in {e[1] for e in env.mqtt.events if e[0] == "subscribe"}
+    env.mqtt.inject(COMMANDS[3], b"1.5")
+    env.mqtt.inject(COMMANDS[4], b"4")
+    await env.until(
+        lambda: len(env.mqtt.published(SETTING_STATES[3])) == 2 and len(env.mqtt.published(SETTING_STATES[4])) == 2
+    )
+    assert env.mqtt.published(SETTING_STATES[3])[-1] == ("1.5", 1, True)
+    assert env.mqtt.published(SETTING_STATES[4])[-1] == ("4", 1, True)
+    assert env.settings.updates == [{"modbus_timeout": 1.5}, {"modbus_retries": 4}]

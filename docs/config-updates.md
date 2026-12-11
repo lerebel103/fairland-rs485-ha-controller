@@ -40,10 +40,12 @@ Only user-configurable fields that do not affect startup topology are updatable:
 | `control.cooling_target_c` | float | board-dependent | Cooling setpoint in °C |
 | `gateway_host` (`modbus.host`) | str | non-empty, TCP mode only | Gateway address; the client switches to it live |
 | `gateway_port` (`modbus.port`) | int | 1 to 65535, TCP mode only | Gateway port; the client switches to it live |
+| `modbus_timeout` (`modbus.timeout`) | float | 0.2 to 30 s (default 0.5), both modes | Reply timeout; the client closes the link and the next read uses the new value |
+| `modbus_retries` (`modbus.retries`) | int | 0 to 5 (default 2), both modes | Times a failed read is repeated; applies from the next read, the link stays open |
 
 Non-updatable (require restart):
 - `broker.*`: connection to MQTT would need re-establishment
-- `modbus.unit_id`, `modbus.framing`, `modbus.timeout` and every serial field
+- `modbus.unit_id`, `modbus.framing` and every serial field
 - `board.profile`: register map is loaded at startup
 
 ## Update Message Format

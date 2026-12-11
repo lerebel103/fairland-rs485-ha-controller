@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import contextlib
 import logging
+import os
 import signal
 import time
 from collections.abc import Mapping, Sequence
@@ -18,7 +19,7 @@ from app.ha.bridge import BrokerConfigError, HaBridge, aiomqtt_connector, valida
 from app.ha.controls import ControlHandler
 from app.ha.keys import Keys
 from app.ha.settings import DEFAULT_PORT, SettingsHandler
-from app.log_throttle import LogThrottle
+from app.log_throttle import LogThrottle, safe_text
 from app.modbus import codec
 from app.modbus.boards import get_profile
 from app.modbus.client import ModbusClient
@@ -51,6 +52,7 @@ def build_client(modbus: ModbusConfig, board_profile: BoardProfile) -> ModbusCli
             unit_id=modbus.unit_id,
             framing=framing,
             timeout=modbus.timeout,
+            retries=modbus.retries,
         )
     if modbus.mode == "serial":
         logger.info(f"Connecting to Modbus RTU device at {modbus.serial_port}")
@@ -64,6 +66,7 @@ def build_client(modbus: ModbusConfig, board_profile: BoardProfile) -> ModbusCli
             unit_id=modbus.unit_id,
             framing=Framing.RTU,  # always RTU for serial
             timeout=modbus.timeout,
+            retries=modbus.retries,
         )
     raise ValueError(f"Unknown modbus mode: {modbus.mode}")
 
@@ -115,7 +118,15 @@ class ConfigSettings:
     def poll_interval_s(self) -> int:
         return self._config().control.poll_interval_s
 
-    def update(self, **changes: str | int) -> None:
+    @property
+    def modbus_timeout(self) -> float:
+        return self._config().modbus.timeout
+
+    @property
+    def modbus_retries(self) -> int:
+        return self._config().modbus.retries
+
+    def update(self, **changes: str | int | float) -> None:
         try:
             new = merge_config_update(self._config(), dict(changes))
         except ConfigError as exc:
@@ -374,6 +385,29 @@ async def main_async(config_path: str) -> int:
         return 1
 
 
+_LOG_FORMAT = "%(asctime)s %(levelname)s %(name)s: %(message)s"
+_LOG_LEVELS = {"DEBUG": logging.DEBUG, "INFO": logging.INFO, "WARNING": logging.WARNING, "ERROR": logging.ERROR}
+_LIBRARY_LOGGERS = ("pymodbus", "pymodbus_internal")
+
+
+def configure_logging(env: Mapping[str, str] | None = None) -> None:
+    """Set the log level from `LOG_LEVEL` (default INFO) and keep pymodbus quiet unless it is DEBUG (spec R9).
+
+    pymodbus logs every record, its "No response received" error with packet traces included,
+    through `pymodbus.logging`, a child of `pymodbus`; a level above CRITICAL silences them all.
+    """
+    raw = (os.environ if env is None else env).get("LOG_LEVEL")
+    name = raw.strip().upper() if raw is not None else "INFO"
+    level = _LOG_LEVELS.get(name)
+    logging.basicConfig(level=level or logging.INFO, format=_LOG_FORMAT)
+    logging.getLogger().setLevel(level or logging.INFO)
+    debug = level == logging.DEBUG
+    for library in _LIBRARY_LOGGERS:
+        logging.getLogger(library).setLevel(logging.NOTSET if debug else logging.CRITICAL + 1)
+    if level is None:
+        logger.warning("LOG_LEVEL=%s is not one of DEBUG, INFO, WARNING, ERROR; using INFO", safe_text(raw))
+
+
 def main(argv: list[str] | None = None) -> int:
     """Parse the command line and run the controller."""
     parser = argparse.ArgumentParser(prog="app", description="Fairland RS485 HA controller")
@@ -381,7 +415,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--version", action="version", version=__version__)
     args = parser.parse_args(argv)
 
-    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
+    configure_logging()
 
     try:
         return asyncio.run(main_async(args.config))

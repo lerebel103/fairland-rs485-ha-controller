@@ -306,3 +306,20 @@ def test_outlet_temperature_is_enabled() -> None:
 def test_diagnostics_keep_their_enablement(key, enabled) -> None:
     e = {e.key: e for e in build_catalogue(MWH366)}[key]
     assert (e.category, e.enabled_by_default) == ("diagnostic", enabled)
+
+
+def test_timeout_and_retries_entities() -> None:
+    """S1.1, S1.2, S1.6"""
+    by = _by_key()
+    assert (by["modbus_timeout"].component, by["modbus_timeout"].name, by["modbus_timeout"].unit) == (
+        "number",
+        "Modbus timeout",
+        "s",
+    )
+    assert (by["modbus_retries"].component, by["modbus_retries"].name, by["modbus_retries"].unit) == (
+        "number",
+        "Modbus retries",
+        None,
+    )
+    for k in ("modbus_timeout", "modbus_retries"):
+        assert by[k].category == "config" and not by[k].pump

@@ -14,13 +14,14 @@ modbus:
   # For use with Modbus TCP gateway wired to heat pump's RS485 header.
   # Gateway must be in "Modbus TCP to RTU" mode, serial 9600 8N1.
   mode: "tcp"
-  # The host and port are the starting values: change them later from Home Assistant
-  # (device page, Configuration section) and the app saves the new address here.
+  # The host, port, timeout and retries are the starting values: change them later from Home
+  # Assistant (device page, Configuration section) and the app saves the new values here.
   host: "192.168.1.40"
   port: 502                      # optional, default 502
   unit_id: 1                     # optional, default 1 (range 1-247)
   framing: "auto"                # optional, one of: auto, RTU_OVER_TCP, TCP
-  timeout: 3.0                   # optional, default 3.0 (seconds, above zero)
+  timeout: 0.5                   # optional, default 0.5 (seconds, 0.2 to 30)
+  retries: 2                     # optional, default 2 (0 to 5; failed reads are repeated, writes never)
 
   # ===== Serial RTU Mode (alternative to TCP) =====
   # For use with direct USB RS485 adapter connected to heat pump.

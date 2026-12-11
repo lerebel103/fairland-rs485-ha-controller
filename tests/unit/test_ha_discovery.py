@@ -221,7 +221,7 @@ def test_disabled_entities_flagged(entries):
             assert "enabled_by_default" not in p
 
 
-SETTINGS = ("gateway_host", "gateway_port", "poll_interval")
+SETTINGS = ("gateway_host", "gateway_port", "poll_interval", "modbus_timeout", "modbus_retries")
 
 
 def test_settings_entities_topics_and_availability(entries):
@@ -433,3 +433,50 @@ def test_retired_entities_are_cleared():
 
     assert retired_discovery_topics(NODE) == [f"homeassistant/sensor/{NODE}_diag_app_version/config"]
     assert not set(retired_discovery_topics(NODE)) & {t for t, _ in build(MWH366)}
+
+
+def test_timeout_and_retries_boxes_have_their_bounds(entries):
+    """S1.1, S1.3"""
+    timeout = entries["modbus_timeout"][1]
+    assert (timeout["mode"], timeout["min"], timeout["max"], timeout["step"]) == ("box", 0.2, 30, 0.1)
+    assert timeout["unit_of_measurement"] == "s" and timeout["name"] == "Modbus timeout"
+    retries = entries["modbus_retries"][1]
+    assert (retries["mode"], retries["min"], retries["max"], retries["step"]) == ("box", 0, 5, 1)
+    assert "unit_of_measurement" not in retries and retries["name"] == "Modbus retries"
+    for p in (timeout, retries):
+        assert p["default_entity_id"].startswith("number.") and p["entity_category"] == "config"
+
+
+def test_timeout_and_retries_are_present_for_every_board_profile():
+    """S1.6"""
+    for profile in PROFILES.values():
+        found = {topic for topic, _ in build(profile)}
+        for key in ("modbus_timeout", "modbus_retries"):
+            assert topics.discovery_topic("number", NODE, key) in found
+
+
+def test_the_setting_bounds_agree_across_config_client_settings_and_discovery():
+    """The limits are written in four places; each must accept the ends and refuse just outside."""
+    from app.config import ConfigError, _parse_retries, _parse_timeout
+    from app.ha.discovery import SETTING_FIELDS
+    from app.ha.settings import validate_retries, validate_timeout
+    from app.modbus.client import RETRIES_RANGE, TIMEOUT_RANGE_S
+
+    assert (SETTING_FIELDS["modbus_timeout"]["min"], SETTING_FIELDS["modbus_timeout"]["max"]) == TIMEOUT_RANGE_S
+    assert (SETTING_FIELDS["modbus_retries"]["min"], SETTING_FIELDS["modbus_retries"]["max"]) == RETRIES_RANGE
+    assert TIMEOUT_RANGE_S == (0.2, 30.0) and RETRIES_RANGE == (0, 5)
+    assert _parse_timeout(0.2, "t") == 0.2 and _parse_timeout(30, "t") == 30.0
+    assert validate_timeout("0.2") == 0.2 and validate_timeout("30") == 30.0
+    assert _parse_retries(0, "r") == 0 and _parse_retries(5, "r") == 5
+    assert validate_retries("0") == 0 and validate_retries("5") == 5
+    for bad in (0.1, 30.1):
+        with pytest.raises(ConfigError):
+            _parse_timeout(bad, "t")
+    for bad in ("0.1", "31"):
+        with pytest.raises(ValueError):
+            validate_timeout(bad)
+    for bad in (-1, 6):
+        with pytest.raises(ConfigError):
+            _parse_retries(bad, "r")
+    with pytest.raises(ValueError):
+        validate_retries("6")

@@ -39,21 +39,30 @@ from app.modbus.boards.mwh366 import PROFILE
 from tests.unit.fakes import FakeCommands, FakeIncoming, FakeMqtt, FakeSettings
 
 NODE = "pool_heat_pump"
-KEYS = ("gateway_host", "gateway_port", "poll_interval")
+KEYS = ("gateway_host", "gateway_port", "poll_interval", "modbus_timeout", "modbus_retries")
 COMMANDS = [topics.setting_command(NODE, k) for k in KEYS]
 REAL_TOPICS = [*COMMANDS, topics.HA_STATUS_TOPIC, *(topics.setting_state(NODE, k) for k in KEYS)]
 APP_HA = Path(__file__).resolve().parents[2] / "app" / "ha"
 
 
 class StrictGateway:
-    """Allows `reconnect(host, port)` only. Anything else is recorded and raises AssertionError."""
+    """Allows `reconnect(host, port)`, `set_timeout(seconds)` and `set_retries(n)` only (none sends a
+    request). Anything else is recorded and raises AssertionError."""
 
     def __init__(self) -> None:
         self.reconnects: list[tuple[Any, Any]] = []
+        self.timeouts: list[Any] = []
+        self.retries: list[Any] = []
         self.forbidden: list[str] = []
 
     async def reconnect(self, host: str, port: int) -> None:
         self.reconnects.append((host, port))
+
+    async def set_timeout(self, seconds: float) -> None:
+        self.timeouts.append(seconds)
+
+    def set_retries(self, retries: int) -> None:
+        self.retries.append(retries)
 
     def __getattr__(self, name: str) -> Any:
         self.forbidden.append(name)
@@ -146,6 +155,16 @@ def test_valid_commands_do_reach_reconnect_only() -> None:
     gateway, _ = asyncio.run(_drive(messages))
     assert gateway.forbidden == []
     assert gateway.reconnects == [("other.local", 5000)]
+
+
+def test_valid_timeout_and_retries_commands_reach_only_their_setters() -> None:
+    messages = [
+        FakeIncoming(topics.setting_command(NODE, "modbus_timeout"), b"1.5"),
+        FakeIncoming(topics.setting_command(NODE, "modbus_retries"), b"4"),
+    ]
+    gateway, _ = asyncio.run(_drive(messages))
+    assert gateway.forbidden == [] and gateway.reconnects == []
+    assert gateway.timeouts == [1.5] and gateway.retries == [4]
 
 
 def test_strict_gateway_records_other_use() -> None:

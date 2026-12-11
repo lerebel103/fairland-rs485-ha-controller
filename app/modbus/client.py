@@ -12,6 +12,8 @@ reachable stays easy to see. Only reply classification and the connection helper
 from __future__ import annotations
 
 import asyncio
+import logging
+import math
 import time
 from collections.abc import Awaitable, Callable, Mapping
 from dataclasses import dataclass
@@ -40,7 +42,12 @@ from app.modbus.readonly_link import (
 
 BACKOFF_START_S = 1.0
 BACKOFF_MAX_S = 60.0
-DEFAULT_TIMEOUT_S = 3.0
+DEFAULT_TIMEOUT_S = 0.5
+DEFAULT_RETRIES = 2
+TIMEOUT_RANGE_S = (0.2, 30.0)
+RETRIES_RANGE = (0, 5)
+
+logger = logging.getLogger(__name__)
 
 
 class ModbusLink(Protocol):
@@ -106,6 +113,7 @@ class ModbusClient:
         unit_id: int | None = None,
         framing: Framing = Framing.TCP,
         timeout: float = DEFAULT_TIMEOUT_S,
+        retries: int = DEFAULT_RETRIES,
         connector: Connector | None = None,
         sleep: Callable[[float], Awaitable[None]] = asyncio.sleep,
         monotonic: Callable[[], float] = time.monotonic,
@@ -120,6 +128,9 @@ class ModbusClient:
         # handling must apply whatever framing the caller passed.
         self._framing = Framing.RTU if serial_port else framing
 
+        self._timeout = timeout
+        self._retries = retries
+
         # Set up the connector
         if connector is not None:
             self._connector: Connector = connector
@@ -127,10 +138,12 @@ class ModbusClient:
             # Determine if we're using TCP or serial
             if serial_port:
                 # Serial RTU mode
-                self._connector = lambda: open_serial_client(serial_port, baudrate, parity, bytesize, stopbits, timeout)
+                self._connector = lambda: open_serial_client(
+                    serial_port, baudrate, parity, bytesize, stopbits, self._timeout
+                )
             else:
                 # TCP mode: the address is read at each connect, so `reconnect` can change it
-                self._connector = lambda: open_client(self._host, self._port, timeout, framing)
+                self._connector = lambda: open_client(self._host, self._port, self._timeout, framing)
 
         self._serial = bool(serial_port)
         self._host = host
@@ -156,8 +169,44 @@ class ModbusClient:
     def connected(self) -> bool:
         return self._client is not None and self._client.connected
 
+    @property
+    def timeout(self) -> float:
+        return self._timeout
+
+    @property
+    def retries(self) -> int:
+        return self._retries
+
     def close(self) -> None:
         self._drop()
+
+    def set_retries(self, retries: int) -> None:
+        """Use a new number of read repeats from the next read on (spec C8); ValueError changes nothing."""
+        low, high = RETRIES_RANGE
+        if isinstance(retries, bool) or not isinstance(retries, int) or not low <= retries <= high:
+            raise ValueError(f"retries must be an integer from {low} to {high}, got {retries!r}")
+        self._retries = retries
+
+    async def set_timeout(self, seconds: float) -> None:
+        """Use a new reply timeout (spec C8): wait for the request in flight, close the link.
+
+        The next read connects with the new timeout, without waiting for an earlier backoff. The
+        gateway address is untouched, so a poll pass in progress is not voided.
+        """
+        low, high = TIMEOUT_RANGE_S
+        if (
+            isinstance(seconds, bool)
+            or not isinstance(seconds, int | float)
+            or not math.isfinite(seconds)
+            or not low <= seconds <= high
+        ):
+            raise ValueError(f"timeout must be a number from {low:g} to {high:g} seconds, got {seconds!r}")
+        async with self._lock:
+            self._timeout = float(seconds)
+            self._drop()
+            self._next_attempt_at = 0.0
+            self._backoff_s = BACKOFF_START_S
+            self._unproven = False
 
     async def reconnect(self, host: str, port: int) -> None:
         """Switch a TCP client to a new gateway address (spec C6); ValueError for a serial client.
@@ -233,6 +282,18 @@ class ModbusClient:
         return PollSnapshot(MappingProxyType(values), tuple(results), taken_at, complete)
 
     async def _read_locked(self, spec: BlockSpec) -> BlockResult:
+        """One read, repeated up to `retries` times while the failure is repeatable (spec C7)."""
+        result = await self._read_once(spec)
+        repeats = 0
+        while repeats < self._retries and _repeatable(result):
+            repeats += 1
+            if self._framing is Framing.RTU:
+                self._drop()  # flush: a late reply to the failed attempt cannot match the repeat
+            logger.debug("repeating %s %d (%d of %d)", spec.table, spec.start, repeats, self._retries)
+            result = await self._read_once(spec)
+        return result
+
+    async def _read_once(self, spec: BlockSpec) -> BlockResult:
         if not await self._ensure_connected():
             return _failed(spec, FailReason.CONNECTION_LOST)
         await self._wait_gap()
@@ -364,6 +425,14 @@ class ModbusClient:
 
 def _spec(block: BlockDef) -> BlockSpec:
     return BlockSpec(block.table, block.start, block.count)
+
+
+def _repeatable(result: BlockResult) -> bool:
+    return result.outcome is Outcome.FAILED and result.reason in (
+        FailReason.NO_REPLY,
+        FailReason.GATEWAY_EXCEPTION,
+        FailReason.WRONG_LENGTH,
+    )
 
 
 def _failed(spec: BlockSpec, reason: FailReason) -> BlockResult:

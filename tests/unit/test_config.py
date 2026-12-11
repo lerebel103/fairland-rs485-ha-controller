@@ -875,3 +875,181 @@ def _write(tmp_path, data):
     path = tmp_path / "c.yaml"
     path.write_text(yaml.dump(data))
     return str(path)
+
+
+# ---- timeout and retries options (modbus-connection R4, R8) ---------------------------------------
+
+
+def test_timeout_and_retries_default_to_half_a_second_and_two(temp_config_file, valid_config_dict):
+    """R4.3, R8.1"""
+    valid_config_dict["modbus"].pop("timeout", None)
+    valid_config_dict["modbus"].pop("retries", None)
+    write(temp_config_file, valid_config_dict)
+    modbus = load_config(temp_config_file).modbus
+    assert (modbus.timeout, modbus.retries) == (0.5, 2)
+
+
+def test_a_legacy_gateway_only_file_gets_the_same_defaults(temp_config_file):
+    """R8.4"""
+    write(temp_config_file, {"broker": {"host": "b"}, "gateway": {"host": "gw.local"}})
+    modbus = load_config(temp_config_file).modbus
+    assert (modbus.timeout, modbus.retries) == (0.5, 2)
+
+
+def test_a_legacy_gateway_section_can_set_both(temp_config_file):
+    """R8.4"""
+    write(temp_config_file, {"broker": {"host": "b"}, "gateway": {"host": "gw.local", "timeout": 1.5, "retries": 4}})
+    modbus = load_config(temp_config_file).modbus
+    assert (modbus.timeout, modbus.retries) == (1.5, 4)
+
+
+@pytest.mark.parametrize("value", [0.2, 30])
+def test_the_timeout_limits_are_accepted(temp_config_file, valid_config_dict, value):
+    """R4.1, R4.4"""
+    valid_config_dict["modbus"]["timeout"] = value
+    write(temp_config_file, valid_config_dict)
+    assert load_config(temp_config_file).modbus.timeout == float(value)
+
+
+@pytest.mark.parametrize("bad", [0, 0.1, 31, -1, float("nan"), float("inf"), "abc", True])
+def test_a_timeout_outside_0_2_to_30_is_refused(temp_config_file, valid_config_dict, bad):
+    """R4.2"""
+    valid_config_dict["modbus"]["timeout"] = bad
+    write(temp_config_file, valid_config_dict)
+    with pytest.raises(ConfigError, match="timeout"):
+        load_config(temp_config_file)
+
+
+@pytest.mark.parametrize(("raw", "expected"), [(0, 0), (5, 5), ("3", 3), (2, 2)])
+def test_retries_accepts_0_to_5_and_integer_strings(temp_config_file, valid_config_dict, raw, expected):
+    """R8.2"""
+    valid_config_dict["modbus"]["retries"] = raw
+    write(temp_config_file, valid_config_dict)
+    assert load_config(temp_config_file).modbus.retries == expected
+
+
+@pytest.mark.parametrize("bad", [-1, 6, 1.5, True, "x", "1.5", None, [1]])
+def test_retries_outside_0_to_5_or_not_an_integer_is_refused(temp_config_file, valid_config_dict, bad):
+    """R8.3"""
+    valid_config_dict["modbus"]["retries"] = bad
+    write(temp_config_file, valid_config_dict)
+    with pytest.raises(ConfigError, match="retries"):
+        load_config(temp_config_file)
+
+
+def test_the_example_config_documents_both_options_and_loads():
+    """R8.5"""
+    text = Path("config.yaml.example").read_text()
+    assert "timeout: 0.5" in text and "retries: 2" in text and "0.2 to 30" in text and "0 to 5" in text
+    modbus = load_config("config.yaml.example").modbus
+    assert (modbus.timeout, modbus.retries) == (0.5, 2)
+
+
+# ---- runtime update and persistence of timeout and retries (modbus-connection R5, config-and-state 5.6) --
+
+
+def _serial_old(tmp_path, temp_config_file):
+    write(temp_config_file, serial_config(tmp_path, timeout=7, stopbits=2))
+    return load_config(temp_config_file)
+
+
+def test_merge_applies_a_timeout_and_retries_update_in_tcp_mode(temp_config_file, valid_config_dict):
+    """R5.2, R5.4"""
+    valid_config_dict["modbus"].update(framing="RTU_OVER_TCP", unit_id=3)
+    write(temp_config_file, valid_config_dict)
+    old = load_config(temp_config_file)
+    new = merge_config_update(old, {"modbus_timeout": 1.5, "modbus_retries": 4})
+    assert (new.modbus.timeout, new.modbus.retries) == (1.5, 4)
+    assert (new.modbus.host, new.modbus.port, new.modbus.framing, new.modbus.unit_id) == (
+        old.modbus.host,
+        old.modbus.port,
+        "RTU_OVER_TCP",
+        3,
+    )
+    assert new.control == old.control and new.broker == old.broker
+
+
+def test_merge_applies_a_timeout_and_retries_update_in_serial_mode(tmp_path, temp_config_file):
+    """R5.1, R5.4"""
+    old = _serial_old(tmp_path, temp_config_file)
+    new = merge_config_update(old, {"modbus_timeout": 2.0, "modbus_retries": 0})
+    assert (new.modbus.timeout, new.modbus.retries) == (2.0, 0)
+    assert new.modbus.serial_port == old.modbus.serial_port and new.modbus.stopbits == 2
+    assert new.modbus.baudrate == old.modbus.baudrate and new.modbus.parity == old.modbus.parity
+
+
+def test_a_control_update_keeps_timeout_and_retries(temp_config_file, valid_config_dict):
+    """R5.1"""
+    valid_config_dict["modbus"].update(timeout=1.5, retries=4)
+    write(temp_config_file, valid_config_dict)
+    new = merge_config_update(load_config(temp_config_file), {"poll_interval_s": 20})
+    assert (new.modbus.timeout, new.modbus.retries) == (1.5, 4)
+
+
+@pytest.mark.parametrize(
+    ("update", "field"),
+    [
+        ({"modbus_timeout": 0.1}, "timeout"),
+        ({"modbus_timeout": 31}, "timeout"),
+        ({"modbus_timeout": True}, "timeout"),
+        ({"modbus_timeout": "x"}, "timeout"),
+        ({"modbus_retries": 6}, "retries"),
+        ({"modbus_retries": -1}, "retries"),
+        ({"modbus_retries": 1.5}, "retries"),
+        ({"modbus_retries": True}, "retries"),
+    ],
+)
+def test_merge_rejects_an_invalid_timeout_or_retries(temp_config_file, valid_config_dict, update, field):
+    write(temp_config_file, valid_config_dict)
+    old = load_config(temp_config_file)
+    with pytest.raises(ConfigError, match=field):
+        merge_config_update(old, update)
+    assert (old.modbus.timeout, old.modbus.retries) == (0.5, 2)
+
+
+def test_merge_still_refuses_host_and_port_in_serial_mode(tmp_path, temp_config_file):
+    """R5.3"""
+    old = _serial_old(tmp_path, temp_config_file)
+    for key, value in (("gateway_host", "gw.local"), ("gateway_port", 4196)):
+        with pytest.raises(ConfigError, match=key):
+            merge_config_update(old, {key: value, "modbus_retries": 1})
+
+
+def _save(path, config):
+    persistence = Persistence(path, debounce_delay_s=0.0)
+    persistence._pending_config = config
+    persistence._do_save()
+    return yaml.safe_load(Path(path).read_text())
+
+
+def test_persistence_writes_timeout_and_retries_to_the_modbus_section(temp_config_file, valid_config_dict):
+    """CS5.6"""
+    valid_config_dict["extra"] = {"keep": "me"}
+    write(temp_config_file, valid_config_dict)
+    new = merge_config_update(load_config(temp_config_file), {"modbus_timeout": 1.5, "modbus_retries": 4})
+    saved = _save(temp_config_file, new)
+    assert (saved["modbus"]["timeout"], saved["modbus"]["retries"]) == (1.5, 4)
+    assert saved["modbus"]["host"] == "192.168.1.40" and saved["extra"] == {"keep": "me"}
+    assert load_config(temp_config_file).modbus.retries == 4
+
+
+def test_persistence_writes_both_into_a_legacy_gateway_section(temp_config_file):
+    """CS5.6"""
+    write(temp_config_file, {"broker": {"host": "b"}, "gateway": {"host": "gw.local", "unit_id": 3}})
+    new = merge_config_update(load_config(temp_config_file), {"modbus_timeout": 2.5, "modbus_retries": 1})
+    saved = _save(temp_config_file, new)
+    assert "modbus" not in saved
+    assert (saved["gateway"]["timeout"], saved["gateway"]["retries"], saved["gateway"]["unit_id"]) == (2.5, 1, 3)
+    assert load_config(temp_config_file).modbus.timeout == 2.5
+
+
+def test_persistence_in_serial_mode_writes_both_and_leaves_serial_fields(tmp_path, temp_config_file):
+    """CS5.6"""
+    old = _serial_old(tmp_path, temp_config_file)
+    before = yaml.safe_load(Path(temp_config_file).read_text())["modbus"]
+    saved = _save(temp_config_file, merge_config_update(old, {"modbus_timeout": 2.0, "modbus_retries": 3}))["modbus"]
+    assert (saved["timeout"], saved["retries"]) == (2.0, 3)
+    assert {k: v for k, v in saved.items() if k not in ("timeout", "retries")} == {
+        k: v for k, v in before.items() if k not in ("timeout", "retries")
+    }
+    assert "host" not in saved and "port" not in saved

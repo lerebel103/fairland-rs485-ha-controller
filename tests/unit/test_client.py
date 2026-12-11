@@ -37,6 +37,7 @@ class Rig:
 
     def __init__(self, profile=M366, *clients_or_errors, clock=None, framing=Framing.TCP, **kw):
         self.clock = clock or FakeClock()
+        kw.setdefault("retries", 0)  # the older scenarios assume one attempt; retries have their own tests
         self.connects = 0
         self.connect_times: list[float] = []
         self._queue = list(clients_or_errors) or [FakeWritableClient(self.clock)]
@@ -694,7 +695,12 @@ async def test_serial_is_always_rtu_so_a_timeout_drops_the_connection(serial_ope
     second = FakeWritableClient(clock, [registers([1, 2, 3])])
     clients.extend([first, second])
     client = ModbusClient(
-        M366, serial_port="/dev/ttyUSB0", framing=Framing.TCP, sleep=clock.sleep, monotonic=clock.monotonic
+        M366,
+        serial_port="/dev/ttyUSB0",
+        framing=Framing.TCP,
+        retries=0,
+        sleep=clock.sleep,
+        monotonic=clock.monotonic,
     )
     assert (await client.read_block(BlockDef(H, 0, 3))).reason is FailReason.NO_REPLY
     result = await client.read_block(BlockDef(H, 0, 3))
@@ -847,3 +853,284 @@ async def test_a_poll_pass_spanning_a_gateway_change_is_discarded(tcp_opens):
     assert len(new.calls) == 0, "nothing of the void pass was read from the new gateway"
     fresh = await client.poll()
     assert fresh.complete and len(new.calls) == len(blocks)
+
+
+# ---- read retries (C7) ---------------------------------------------------------------------------
+
+B3 = BlockDef(H, 0, 3)
+GOOD = registers([1, 2, 3])
+
+
+async def test_a_read_is_repeated_once_and_the_second_attempt_is_returned():
+    """C7.1"""
+    rig = make_rig(script=[no_reply(), GOOD], retries=2)
+    result = await rig.client.read_block(B3)
+    assert result.outcome is Outcome.OK and result.values == (1, 2, 3)
+    assert len(rig.fake.calls) == 2
+
+
+async def test_a_poll_pass_where_a_repeat_succeeds_is_complete():
+    """C7.1"""
+    script = full_poll_script()
+    script.insert(3, no_reply())
+    rig = make_rig(script=script, retries=2)
+    snap = await rig.client.poll()
+    assert snap.complete and len(rig.fake.calls) == len(M366.poll_blocks) + 1
+
+
+async def test_three_misses_with_two_retries_fail_after_three_requests_and_the_pass_goes_on():
+    """C7.2"""
+    script = full_poll_script()
+    script[3:4] = [no_reply(), no_reply(), no_reply()]
+    rig = make_rig(script=script, retries=2)
+    snap = await rig.client.poll()
+    failed = snap.blocks[3]
+    assert failed.outcome is Outcome.FAILED and failed.reason is FailReason.NO_REPLY
+    assert len(rig.fake.calls) == len(M366.poll_blocks) + 2
+    assert all(r.outcome is Outcome.OK for r in snap.blocks[4:])
+
+
+async def test_retries_zero_sends_one_request():
+    """C7.3"""
+    rig = make_rig(script=[no_reply()], retries=0)
+    result = await rig.client.read_block(B3)
+    assert result.reason is FailReason.NO_REPLY and len(rig.fake.calls) == 1
+
+
+@pytest.mark.parametrize("bad", [error(0x0A), error(0x0B), registers([1, 2])], ids=["0a", "0b", "wrong_length"])
+async def test_a_gateway_exception_or_wrong_length_is_repeated(bad):
+    """C7.4"""
+    rig = make_rig(script=[bad, GOOD], retries=1)
+    result = await rig.client.read_block(B3)
+    assert result.outcome is Outcome.OK and len(rig.fake.calls) == 2
+
+
+async def test_a_modbus_exception_is_not_repeated():
+    """C7.5"""
+    rig = make_rig(script=[error(2)], retries=2)
+    result = await rig.client.read_block(B3)
+    assert result.outcome is Outcome.REFUSED and len(rig.fake.calls) == 1
+
+
+async def test_a_lost_connection_is_not_repeated():
+    """C7.5"""
+    rig = make_rig(script=[lost()], retries=2)
+    result = await rig.client.read_block(B3)
+    assert result.reason is FailReason.CONNECTION_LOST and len(rig.fake.calls) == 1
+    assert not rig.client.connected
+
+
+async def test_a_repeat_waits_the_gap_and_the_quiet_period_and_asks_for_the_same_block():
+    """C7.6"""
+    rig = make_rig(script=[no_reply(), no_reply(), GOOD], retries=2)
+    await rig.client.read_block(B3)
+    first, second, third = rig.fake.calls
+    assert second.time - rig.fake.ends[0] >= max(QUIET_AFTER_FAILURE_S, GAP)  # the gap runs inside the quiet period
+    assert third.time - rig.fake.ends[1] >= QUIET_AFTER_FAILURE_S
+    assert {(c.method, c.address, c.count) for c in rig.fake.calls} == {("read_holding_registers", 0, 3)}
+
+
+async def test_on_rtu_the_connection_is_reopened_before_a_repeat_and_the_repeat_is_confirmed():
+    """C7.7"""
+    clock = FakeClock()
+    first = FakeWritableClient(clock, [no_reply()])
+    second = FakeWritableClient(clock, [GOOD])
+    rig = Rig(M366, first, second, clock=clock, framing=Framing.RTU, retries=2)
+    result = await rig.client.read_block(B3)
+    assert result.outcome is Outcome.OK and not result.unconfirmed
+    assert first.closed == 1 and rig.connects == 2 and len(second.calls) == 1
+
+
+async def test_on_tcp_the_connection_is_kept_for_a_repeat():
+    """C7.7"""
+    rig = make_rig(script=[no_reply(), GOOD], retries=2)
+    result = await rig.client.read_block(B3)
+    assert result.outcome is Outcome.OK and rig.connects == 1 and rig.fake.closed == 0
+
+
+async def test_the_read_back_after_a_write_is_repeated_and_the_write_is_sent_once():
+    """C7.8"""
+    rig = make_rig(V366, script=[ack(), no_reply(), registers([0, 3, 0])], retries=2)
+    result = await rig.client.write("power_mode", 3)
+    assert result.status is WriteStatus.CONFIRMED
+    assert [c.method for c in rig.fake.calls] == [
+        "write_register",
+        "read_holding_registers",
+        "read_holding_registers",
+    ]
+
+
+async def test_a_write_that_gets_no_reply_is_never_sent_again_whatever_the_retries():
+    """C7.8"""
+    rig = make_rig(V366, script=[no_reply()], retries=5)
+    result = await rig.client.write("power_mode", 3)
+    assert result.status is WriteStatus.FAILED and len(rig.fake.calls) == 1
+
+
+async def test_a_reconnect_requested_during_a_repeat_waits_for_the_whole_read(tcp_opens):
+    """C7.9"""
+    opened, clients = tcp_opens
+    clock = FakeClock()
+    started, release = asyncio.Event(), asyncio.Event()
+
+    class GatedClient(FakeWritableClient):
+        async def _call(self, *args, **kwargs):
+            if len(self.calls) == 1:  # hold the repeat
+                started.set()
+                await release.wait()
+            return await super()._call(*args, **kwargs)
+
+    old = GatedClient(clock, [no_reply(), GOOD])
+    new = FakeWritableClient(clock, [registers([4, 5, 6])])
+    clients.extend([old, new])
+    client = ModbusClient(M366, host="old-gw", retries=2, sleep=clock.sleep, monotonic=clock.monotonic)
+    read = asyncio.create_task(client.read_block(B3))
+    await started.wait()
+    switch = asyncio.create_task(client.reconnect("new-gw", 4196))
+    await asyncio.sleep(0)
+    assert not switch.done() and old.closed == 0
+    release.set()
+    assert (await read).values == (1, 2, 3)
+    await switch
+    assert old.closed == 1 and len(old.calls) == 2 and not new.calls
+
+
+# ---- timeout and retries of a running client (C8) ------------------------------------------------
+
+
+@pytest.fixture
+def timeout_opens(monkeypatch):
+    """Replace the TCP helper; record the timeout of every open and hand out the queued clients."""
+    timeouts, clients = [], []
+
+    async def fake_open(host, port, timeout, framing):
+        timeouts.append(timeout)
+        item = clients.pop(0)
+        if isinstance(item, Exception):
+            raise item
+        return item
+
+    monkeypatch.setattr("app.modbus.client.open_client", fake_open)
+    return timeouts, clients
+
+
+async def test_set_retries_applies_to_the_next_read_and_keeps_the_link():
+    """C8.1"""
+    rig = make_rig(script=[no_reply(), no_reply(), no_reply(), no_reply(), GOOD], retries=0)
+    await rig.client.read_block(B3)
+    rig.client.set_retries(3)
+    assert rig.client.retries == 3
+    assert (await rig.client.read_block(B3)).outcome is Outcome.OK
+    assert len(rig.fake.calls) == 5 and rig.connects == 1 and rig.fake.closed == 0 and rig.client.connected
+
+
+async def test_set_timeout_waits_for_the_request_in_flight_then_closes_and_reconnects_with_it(timeout_opens):
+    """C8.2"""
+    timeouts, clients = timeout_opens
+    clock = FakeClock()
+    started, release = asyncio.Event(), asyncio.Event()
+
+    class SlowClient(FakeWritableClient):
+        async def read_holding_registers(self, address, *, count, device_id):
+            started.set()
+            await release.wait()
+            return await super().read_holding_registers(address, count=count, device_id=device_id)
+
+    old = SlowClient(clock, [GOOD])
+    new = FakeWritableClient(clock, [registers([4, 5, 6])])
+    clients.extend([old, new])
+    client = ModbusClient(M366, host="gw", timeout=1.0, sleep=clock.sleep, monotonic=clock.monotonic)
+    read = asyncio.create_task(client.read_block(B3))
+    await started.wait()
+    change = asyncio.create_task(client.set_timeout(2.5))
+    await asyncio.sleep(0)
+    assert not change.done() and old.closed == 0
+    release.set()
+    assert (await read).values == (1, 2, 3)
+    await change
+    assert old.closed == 1 and client.timeout == 2.5 and not client.connected
+    before = clock.now
+    assert (await client.read_block(B3)).values == (4, 5, 6)
+    assert timeouts == [1.0, 2.5]
+    assert clock.now - before < 1.0  # no backoff wait
+
+
+async def test_set_timeout_skips_an_earlier_backoff(timeout_opens):
+    """C8.2"""
+    timeouts, clients = timeout_opens
+    clock = FakeClock()
+    clients.extend([OSError("down"), FakeWritableClient(clock, [GOOD])])
+    client = ModbusClient(M366, host="gw", sleep=clock.sleep, monotonic=clock.monotonic)
+    assert (await client.read_block(B3)).reason is FailReason.CONNECTION_LOST
+    await client.set_timeout(1.0)
+    assert (await client.read_block(B3)).outcome is Outcome.OK
+    assert timeouts == [0.5, 1.0]
+
+
+async def test_set_timeout_does_not_void_a_poll_pass(timeout_opens):
+    """C8.2"""
+    timeouts, clients = timeout_opens
+    clock = FakeClock()
+    started, release = asyncio.Event(), asyncio.Event()
+    blocks = M366.poll_blocks
+
+    class GatedClient(FakeWritableClient):
+        async def _call(self, *args, **kwargs):
+            if len(self.calls) == 1:
+                started.set()
+                await release.wait()
+            return await super()._call(*args, **kwargs)
+
+    old = GatedClient(clock, [reply_for(b) for b in blocks[:2]])
+    new = FakeWritableClient(clock, [reply_for(b) for b in blocks[2:]])
+    clients.extend([old, new])
+    client = ModbusClient(M366, host="gw", sleep=clock.sleep, monotonic=clock.monotonic)
+    poll = asyncio.create_task(client.poll())
+    await started.wait()
+    change = asyncio.create_task(client.set_timeout(2.0))
+    release.set()
+    snapshot = await poll
+    await change
+    assert snapshot.complete and len(old.calls) == 2 and len(new.calls) == len(blocks) - 2
+    assert timeouts == [0.5, 2.0]
+
+
+@pytest.mark.parametrize("value", [0.19, 30.1, 0, -1, float("nan"), float("inf"), True, "1", None])
+async def test_a_bad_timeout_raises_and_changes_nothing(value):
+    """C8.3"""
+    rig = make_rig(script=[GOOD], timeout=1.0)
+    await rig.client.read_block(B3)
+    with pytest.raises(ValueError, match="timeout"):
+        await rig.client.set_timeout(value)
+    assert rig.client.timeout == 1.0 and rig.client.connected and rig.fake.closed == 0
+
+
+@pytest.mark.parametrize("value", [-1, 6, 1.5, True, False, "2", None, float("nan")])
+def test_bad_retries_raise_and_change_nothing(value):
+    """C8.3"""
+    client = ModbusClient(M366, retries=1)
+    with pytest.raises(ValueError, match="retries"):
+        client.set_retries(value)
+    assert client.retries == 1
+
+
+@pytest.mark.parametrize("value", [0.2, 30, 30.0, 1])
+async def test_the_timeout_bounds_are_accepted(value):
+    """C8.2"""
+    client = ModbusClient(M366)
+    await client.set_timeout(value)
+    assert client.timeout == float(value)
+
+
+@pytest.mark.parametrize("value", [0, 5])
+def test_the_retries_bounds_are_accepted(value):
+    """C8.1"""
+    client = ModbusClient(M366)
+    client.set_retries(value)
+    assert client.retries == value
+
+
+def test_a_client_built_with_no_arguments_has_the_new_defaults():
+    """C8.4"""
+    client = ModbusClient(M366)
+    assert (client.timeout, client.retries) == (0.5, 2)

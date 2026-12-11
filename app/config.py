@@ -15,6 +15,7 @@ import yaml
 
 from app.log_throttle import LogThrottle, safe_text
 from app.modbus.boards import get_profile
+from app.modbus.client import DEFAULT_RETRIES, DEFAULT_TIMEOUT_S, RETRIES_RANGE, TIMEOUT_RANGE_S
 
 logger = logging.getLogger(__name__)
 
@@ -64,7 +65,8 @@ class ModbusConfig:
     parity: str = "N"
     bytesize: int = 8
     stopbits: int = 1
-    timeout: float = 3.0
+    timeout: float = DEFAULT_TIMEOUT_S
+    retries: int = DEFAULT_RETRIES
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,15 +102,34 @@ def _validate_framing(value: str, field_name: str) -> None:
 
 
 def _parse_timeout(value: Any, field_name: str) -> float:
-    """Parse a timeout: a finite number above zero (numeric strings are accepted)."""
+    """Parse a timeout: a finite number of seconds from 0.2 to 30 (numeric strings are accepted)."""
     if isinstance(value, str):
         try:
             value = float(value)
         except ValueError as e:
             raise ConfigError(f"{field_name}: must be a number, got {value!r}") from e
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
-        raise ConfigError(f"{field_name}: must be a finite number above zero, got {value!r}")
+    low, high = TIMEOUT_RANGE_S
+    if (
+        isinstance(value, bool)
+        or not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or not low <= value <= high
+    ):
+        raise ConfigError(f"{field_name}: must be a number from 0.2 to 30 seconds, got {value!r}")
     return float(value)
+
+
+def _parse_retries(value: Any, field_name: str) -> int:
+    """Parse the read retries: an integer from 0 to 5 (integer strings are accepted)."""
+    if isinstance(value, str):
+        try:
+            value = int(value)
+        except ValueError as e:
+            raise ConfigError(f"{field_name}: retries must be an integer, got {value!r}") from e
+    low, high = RETRIES_RANGE
+    if isinstance(value, bool) or not isinstance(value, int) or not low <= value <= high:
+        raise ConfigError(f"{field_name}: retries must be an integer from {low} to {high}, got {value!r}")
+    return value
 
 
 POLL_INTERVAL_DEFAULT_S = 5
@@ -231,7 +252,8 @@ def load_config(path: str | None = None) -> Config:
     modbus_framing = modbus_dict.get("framing", Framing.AUTO)
     _validate_framing(modbus_framing, f"{section}.framing")
 
-    modbus_timeout = _parse_timeout(modbus_dict.get("timeout", 3.0), f"{section}.timeout")
+    modbus_timeout = _parse_timeout(modbus_dict.get("timeout", DEFAULT_TIMEOUT_S), f"{section}.timeout")
+    modbus_retries = _parse_retries(modbus_dict.get("retries", DEFAULT_RETRIES), f"{section}.retries")
 
     # TCP-specific fields
     modbus_host = None
@@ -309,6 +331,7 @@ def load_config(path: str | None = None) -> Config:
         bytesize=modbus_bytesize,
         stopbits=modbus_stopbits,
         timeout=modbus_timeout,
+        retries=modbus_retries,
     )
 
     # Extract board section
@@ -391,6 +414,8 @@ def merge_config_update(old: Config, update_dict: dict[str, Any]) -> Config:
             "cooling_target_c",
             "gateway_host",
             "gateway_port",
+            "modbus_timeout",
+            "modbus_retries",
         }
     )
 
@@ -417,6 +442,7 @@ def merge_config_update(old: Config, update_dict: dict[str, Any]) -> Config:
             "unit_id": old.modbus.unit_id,
             "framing": old.modbus.framing,
             "timeout": old.modbus.timeout,
+            "retries": old.modbus.retries,
         },
         "board": {
             "profile": old.board_profile_key,
@@ -450,6 +476,10 @@ def merge_config_update(old: Config, update_dict: dict[str, Any]) -> Config:
             full_dict["modbus"]["host"] = value
         elif key == "gateway_port":
             full_dict["modbus"]["port"] = value
+        elif key == "modbus_timeout":
+            full_dict["modbus"]["timeout"] = value
+        elif key == "modbus_retries":
+            full_dict["modbus"]["retries"] = value
         else:
             full_dict["control"][key] = value
 
@@ -539,12 +569,14 @@ class Persistence:
             data["control"]["heating_target_c"] = config.control.heating_target_c
             data["control"]["cooling_target_c"] = config.control.cooling_target_c
 
-            # The gateway address is persisted in the section the file already uses, so an old
+            # The connection settings are persisted in the section the file already uses, so an old
             # `gateway`-only file keeps loading with its own defaults.
+            section = "gateway" if "modbus" not in data and "gateway" in data else "modbus"
+            if not isinstance(data.get(section), dict):
+                data[section] = {}
+            data[section]["timeout"] = config.modbus.timeout
+            data[section]["retries"] = config.modbus.retries
             if config.modbus.mode == "tcp":
-                section = "gateway" if "modbus" not in data and "gateway" in data else "modbus"
-                if not isinstance(data.get(section), dict):
-                    data[section] = {}
                 data[section]["host"] = config.modbus.host
                 data[section]["port"] = config.modbus.port
 

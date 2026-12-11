@@ -171,13 +171,17 @@ class FakeSettings:
         gateway_host: str | None = None,
         gateway_port: int = 4196,
         poll_interval_s: int = 5,
+        modbus_timeout: float = 0.5,
+        modbus_retries: int = 2,
     ) -> None:
         self.gateway_host = gateway_host
         self.gateway_port = gateway_port
         self.poll_interval_s = poll_interval_s
-        self.updates: list[dict[str, str | int]] = []
+        self.modbus_timeout = modbus_timeout
+        self.modbus_retries = modbus_retries
+        self.updates: list[dict[str, str | int | float]] = []
 
-    def update(self, **changes: str | int) -> None:
+    def update(self, **changes: str | int | float) -> None:
         self.updates.append(dict(changes))
         for name, value in changes.items():
             setattr(self, name, value)
@@ -197,13 +201,26 @@ class FakeCommands:
 
 
 class FakeGateway:
-    """Implements `GatewayPort`; records `reconnect()` calls."""
+    """Implements `GatewayPort`; records `reconnect()`, `set_timeout()` and `set_retries()` calls."""
 
     def __init__(self) -> None:
         self.reconnects: list[tuple[str, int]] = []
+        self.timeouts: list[float] = []
+        self.retries: list[int] = []
+        self.fail_apply = False
 
     async def reconnect(self, host: str, port: int) -> None:
         self.reconnects.append((host, port))
+
+    async def set_timeout(self, seconds: float) -> None:
+        if self.fail_apply:
+            raise RuntimeError("apply failed")
+        self.timeouts.append(seconds)
+
+    def set_retries(self, retries: int) -> None:
+        if self.fail_apply:
+            raise RuntimeError("apply failed")
+        self.retries.append(retries)
 
 
 class FakeLink:

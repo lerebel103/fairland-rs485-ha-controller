@@ -604,3 +604,184 @@ def test_a_write_that_raised_publishes_nothing():
     bridge = _ValuesBridge()
     feed_bridge(bridge, M366, TimedClient(object()))(*_write_states("failed", None, "power", True))
     assert bridge.values == []
+
+
+# ---- timeout and retries wiring (connection-settings S9, modbus-connection R5.4) -----------------------
+
+
+def test_build_client_gives_the_client_the_configured_timeout_and_retries_in_tcp_mode():
+    client = build_client(tcp(timeout=1.5, retries=4), M366)
+    assert (client.timeout, client.retries) == (1.5, 4)
+
+
+def test_build_client_gives_the_client_the_configured_timeout_and_retries_in_serial_mode():
+    serial = ModbusConfig(mode="serial", unit_id=1, framing="auto", serial_port="/dev/ttyUSB0", timeout=2.0, retries=1)
+    client = build_client(serial, M366)
+    assert (client.timeout, client.retries) == (2.0, 1)
+
+
+def test_build_client_defaults_are_half_a_second_and_two_retries():
+    client = build_client(tcp(), M366)
+    assert (client.timeout, client.retries) == (0.5, 2)
+
+
+def test_settings_port_reads_and_updates_timeout_and_retries(tmp_path):
+    persistence = FakePersistence()
+    updater = seeded_updater(tmp_path)
+    settings = ConfigSettings(updater, persistence)
+    assert (settings.modbus_timeout, settings.modbus_retries) == (0.5, 2)
+    settings.update(modbus_timeout=1.5, modbus_retries=4)
+    assert (settings.modbus_timeout, settings.modbus_retries) == (1.5, 4)
+    assert persistence.saved == [updater.get_config()]
+
+
+def test_a_refused_timeout_or_retries_value_changes_nothing(tmp_path):
+    from app.ha.ports import SettingRejectedError
+
+    persistence = FakePersistence()
+    settings = ConfigSettings(seeded_updater(tmp_path), persistence)
+    for update in ({"modbus_timeout": 0.1}, {"modbus_retries": 6}):
+        with pytest.raises(SettingRejectedError):
+            settings.update(**update)
+    assert (settings.modbus_timeout, settings.modbus_retries) == (0.5, 2) and persistence.saved == []
+
+
+async def test_a_settings_command_changes_the_real_client_and_the_saved_file(tmp_path):
+    """The handler, ConfigSettings, ConfigUpdater, Persistence and a real client with a fake connector."""
+    from app.config import ConfigUpdater, Persistence, load_config
+    from app.ha import topics
+    from app.ha.settings import SettingsHandler
+    from app.modbus.client import ModbusClient
+    from tests.unit.fakes import FakeClock, FakeWritableClient
+
+    path = write_config(tmp_path)
+    updater = ConfigUpdater()
+    updater.update_config(load_config(path))
+    persistence = Persistence(path, debounce_delay_s=60.0)
+    settings = ConfigSettings(updater, persistence)
+    clock = FakeClock()
+    link = FakeWritableClient(clock)
+
+    async def connect():
+        return link
+
+    client = ModbusClient(M366, host="gw.local", connector=connect, sleep=clock.sleep, monotonic=clock.monotonic)
+    handler = SettingsHandler(settings, client, "pool_heat_pump")
+    client._client = link  # an open link, so the timeout change has something to close
+
+    out = await handler.handle(topics.setting_command("pool_heat_pump", "modbus_retries"), b"4", False)
+    assert [m.payload for m in out] == ["4"] and client.retries == 4 and link.closed == 0
+    out = await handler.handle(topics.setting_command("pool_heat_pump", "modbus_timeout"), b"1.5", False)
+    assert [m.payload for m in out] == ["1.5"] and client.timeout == 1.5 and link.closed == 1
+    assert (updater.get_config().modbus.timeout, updater.get_config().modbus.retries) == (1.5, 4)
+    persistence.flush()
+    saved = yaml.safe_load(open(path))
+    assert (saved["modbus"]["timeout"], saved["modbus"]["retries"]) == (1.5, 4)
+
+    for key, payload in (("modbus_timeout", b"0.1"), ("modbus_retries", b"9")):
+        await handler.handle(topics.setting_command("pool_heat_pump", key), payload, False)
+    assert (client.timeout, client.retries) == (1.5, 4) and link.closed == 1
+    assert (updater.get_config().modbus.timeout, updater.get_config().modbus.retries) == (1.5, 4)
+
+
+# ---- library logging (modbus-connection R9) ------------------------------------------------------------
+
+
+class _Records(logging.Handler):
+    def __init__(self):
+        super().__init__(logging.DEBUG)
+        self.records = []
+
+    def emit(self, record):
+        self.records.append(record)
+
+
+@pytest.fixture
+def logging_state():
+    """The real logging module, restored afterwards: the root level, the pymodbus levels, our handler."""
+    names = ("pymodbus", "pymodbus.logging", "pymodbus_internal")
+    root = logging.getLogger()
+    saved = (root.level, [(n, logging.getLogger(n).level) for n in names])
+    handler = _Records()
+    lib = logging.getLogger("pymodbus.logging")
+    lib.addHandler(handler)
+    yield handler
+    lib.removeHandler(handler)
+    root.setLevel(saved[0])
+    for name, level in saved[1]:
+        logging.getLogger(name).setLevel(level)
+
+
+def _library_logs():
+    """What pymodbus does for a lost read: an error with the last frames, and a packet trace."""
+    from pymodbus.logging import Log
+
+    Log.last_log_text, Log.repeat_log = "", False  # the library drops a message equal to the last one
+    Log.error("No response received after {} retries, continue with next request", 0)
+    Log.debug("send: {}", b"\x01\x03", ":hex")
+
+
+def test_by_default_the_library_emits_nothing_at_any_level(logging_state):
+    """R9.1"""
+    app_main.configure_logging({})
+    _library_logs()
+    assert logging_state.records == []
+    assert logging.getLogger().level == logging.INFO
+
+
+@pytest.mark.parametrize("value", ["DEBUG", "debug", " Debug "])
+def test_at_debug_the_library_records_arrive(logging_state, value):
+    """R9.2"""
+    app_main.configure_logging({"LOG_LEVEL": value})
+    _library_logs()
+    levels = {r.levelno for r in logging_state.records}
+    assert levels == {logging.ERROR, logging.DEBUG}
+    assert logging.getLogger().level == logging.DEBUG
+
+
+def test_a_second_call_at_debug_after_the_default_unsilences_the_library(logging_state):
+    """R9.2"""
+    app_main.configure_logging({})
+    app_main.configure_logging({"LOG_LEVEL": "DEBUG"})
+    _library_logs()
+    assert len(logging_state.records) == 2
+
+
+def test_the_apps_own_throttled_warning_is_still_emitted_by_default(logging_state):
+    """R9.3"""
+    from app.log_throttle import LogThrottle
+
+    app_main.configure_logging({})
+    own = _Records()
+    logger = logging.getLogger("app.control.poll_loop")
+    logger.addHandler(own)
+    try:
+        LogThrottle(logger).warning("poll_blocks_failed", "Poll: %d of %d block(s) failed, first: %s", 1, 17, "x")
+    finally:
+        logger.removeHandler(own)
+    assert [r.levelno for r in own.records] == [logging.WARNING]
+
+
+def test_an_unknown_level_uses_info_with_one_warning_and_a_silent_library(logging_state, caplog):
+    """R9.4"""
+    app_main.configure_logging({"LOG_LEVEL": "loud"})
+    warnings = [r for r in caplog.records if "LOG_LEVEL" in r.getMessage()]
+    assert len(warnings) == 1 and warnings[0].levelno == logging.WARNING
+    assert logging.getLogger().level == logging.INFO
+    _library_logs()
+    assert logging_state.records == []
+
+
+@pytest.mark.parametrize(("value", "level"), [("WARNING", logging.WARNING), ("error", logging.ERROR)])
+def test_warning_and_error_set_the_root_level_and_keep_the_library_silent(logging_state, value, level):
+    app_main.configure_logging({"LOG_LEVEL": value})
+    assert logging.getLogger().level == level
+    _library_logs()
+    assert logging_state.records == []
+
+
+def test_main_configures_logging_from_the_environment(monkeypatch, tmp_path):
+    seen = []
+    monkeypatch.setattr(app_main, "configure_logging", lambda env=None: seen.append(env))
+    assert main(["--config", str(tmp_path / "missing.yaml")]) == 1
+    assert seen == [None]
