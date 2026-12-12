@@ -33,8 +33,8 @@ The loop SHALL repeat: wait for the poll interval, call `client.poll()`, store t
 - **THEN** it SHALL be applied after that first poll, as before.
 
 #### Scenario: 1.7
-- **WHEN** a command is queued while a poll is running
-- **THEN** it SHALL be applied when that poll ends, before the loop waits again.
+- **WHEN** a command is queued while a poll is running and a poll has completed before
+- **THEN** it SHALL be applied after the block being read has finished and before the next block is read; a command queued while the last block is being read SHALL be applied when that poll ends, before the loop waits again.
 
 #### Scenario: 1.8
 - **WHEN** no command is queued during a wait
@@ -52,7 +52,7 @@ The loop SHALL call every registered subscriber with `(old_state, new_state)`, b
 - **THEN** the loop SHALL run normally.
 
 ### Requirement: Command queue and writes (L3)
-The loop SHALL hold up to 100 queued commands, apply them in order after a poll through `client.write()`, and record the result of each in `last_write`. A command value MAY be a boolean, an integer or a decimal.
+The loop SHALL hold up to 100 queued commands, apply them in order after a poll or between the blocks of a poll through `client.write()`, and record the result of each in `last_write`. A command value MAY be a boolean, an integer or a decimal.
 
 #### Scenario: 3.1
 - **WHEN** a command is enqueued while the queue holds 100
@@ -129,3 +129,42 @@ A poll that raises, a block that fails or is refused, or a write that raises SHA
 #### Scenario: 7.4
 - **WHEN** a pass has no failed block, or a poll succeeds after one that raised
 - **THEN** the loop SHALL emit one recovery line for each condition that had been logged, and none otherwise.
+
+### Requirement: Commands between the blocks of a poll (L8)
+Once a first poll has completed, the loop SHALL apply the commands queued so far after each block of a poll except the last, then let the poll continue, so that a command never waits for the rest of a pass.
+
+#### Scenario: 8.1
+- **WHEN** a command is queued while block 3 of a 17-block poll is being read
+- **THEN** its write SHALL be sent after block 3 has finished and before block 4 is read, its read-back SHALL reach the subscribers at once, and the poll SHALL then read blocks 4 to 17.
+
+#### Scenario: 8.2
+- **WHEN** a command is queued during the first poll after start
+- **THEN** no write SHALL be sent during that poll, and the command SHALL be applied after it (Scenario 1.6).
+
+#### Scenario: 8.3
+- **WHEN** several commands are queued before a gap between two blocks
+- **THEN** all of them SHALL be written in FIFO order in that gap, a command queued while they are being written SHALL wait for the next gap, and the number written in one gap SHALL NOT exceed the number queued when the gap began.
+
+#### Scenario: 8.4
+- **WHEN** a write returns `mismatch` or `failed`, or raises, during a poll
+- **THEN** it SHALL be recorded as in Scenario 3.2 and the poll SHALL continue with the next block.
+
+#### Scenario: 8.5
+- **WHEN** a register is written during a poll, and the block that covers it was read earlier in that poll
+- **THEN** the snapshot of that poll SHALL hold the value of that register read after the write, whether the write was confirmed, mismatched or failed, and never the earlier reading.
+
+#### Scenario: 8.6
+- **WHEN** a write during a poll has been notified to the subscribers
+- **THEN** the notification that follows the poll SHALL NOT report that write again: its failure SHALL NOT be logged a second time, and its read-back SHALL NOT be published a second time.
+
+#### Scenario: 8.7
+- **WHEN** `stop()` is called during a poll
+- **THEN** no further command SHALL be started, and the poll and a write in progress SHALL finish as in `L6`.
+
+#### Scenario: 8.8
+- **WHEN** writes make a poll last longer than the poll interval
+- **THEN** the next poll SHALL start at once and the one after it one interval after that, as in Scenario 5.4.
+
+#### Scenario: 8.9
+- **WHEN** the connection is lost during a poll
+- **THEN** no command SHALL be applied between the remaining blocks, which are reported failed without being sent, and the queued commands SHALL be applied when the poll ends, as before.
