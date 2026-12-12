@@ -125,6 +125,7 @@ Set once on GitHub by the maintainer.
 2. **Copilot code review**: enable "Automatically request Copilot code review" in the same ruleset (needs a Copilot plan with code review).
 3. **Copilot's instructions**: `.github/copilot-instructions.md`. Keep it in step with `AGENTS.md`.
 4. **Secrets**: `DOCKERHUB_USERNAME` and `DOCKERHUB_TOKEN` for the build workflow.
+5. **Dependabot auto-merge**: enable "Allow auto-merge" (Settings → General → Pull Requests, or `gh api repos/{owner}/{repo} --method PATCH -F allow_auto_merge=true`). `.github/workflows/dependabot-automerge.yml` then turns on auto-merge for Dependabot's patch and minor PRs; GitHub merges each one once the `main` ruleset is satisfied. Major updates, and updates whose type Dependabot does not report, wait for the maintainer. Dependabot-triggered runs cannot read Actions secrets, so `build.yml` builds their images without logging in to Docker Hub or pushing. The workflow needs a Dependabot secret `AUTOMERGE_TOKEN` (Settings → Secrets and variables → Dependabot): a fine-grained token for this repository with Contents and Pull requests read and write. With it, the merge counts as a push to `main`, so CI and the `:main` image build run as for any merge.
 
 ## Tool setup
 

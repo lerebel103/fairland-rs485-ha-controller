@@ -1,0 +1,40 @@
+name: Dependabot auto-merge
+
+# Turns on auto-merge for Dependabot PRs with patch or minor updates.
+# GitHub merges them only once the main ruleset is satisfied (lint, test
+# and build green, every review thread resolved). Major updates are left
+# for the maintainer.
+#
+# AUTOMERGE_TOKEN (a Dependabot secret, not an Actions secret) enables
+# auto-merge instead of GITHUB_TOKEN, so the merge counts as a normal push
+# and the push workflows on main (CI, Docker build of :main) run.
+
+on: pull_request
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  automerge:
+    runs-on: ubuntu-latest
+    if: github.event.pull_request.user.login == 'dependabot[bot]' && github.repository == 'lerebel103/fairland-rs485-ha-controller'
+    steps:
+      - name: Fetch Dependabot metadata
+        id: metadata
+        uses: dependabot/fetch-metadata@v2
+        with:
+          github-token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Enable auto-merge
+        # Allow-list: an empty or unknown update type (some Docker and action
+        # updates) fails closed and is left for the maintainer.
+        if: >-
+          steps.metadata.outputs.update-type == 'version-update:semver-patch' ||
+          steps.metadata.outputs.update-type == 'version-update:semver-minor'
+        run: |
+          test -n "$GH_TOKEN" || { echo "::error::Dependabot secret AUTOMERGE_TOKEN is not set"; exit 1; }
+          gh pr merge --auto --merge "$PR_URL"
+        env:
+          PR_URL: ${{ github.event.pull_request.html_url }}
+          GH_TOKEN: ${{ secrets.AUTOMERGE_TOKEN }}
