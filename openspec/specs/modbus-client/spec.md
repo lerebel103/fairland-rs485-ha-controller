@@ -123,3 +123,92 @@ A TCP client SHALL switch to a new gateway host and port on request, without cha
 #### Scenario: 6.3
 - **WHEN** a reconnect is requested on a serial client
 - **THEN** the client SHALL refuse and SHALL leave the link unchanged.
+
+### Requirement: Read retries (C7)
+A read that gets no usable reply SHALL be repeated up to the configured number of retries. A write SHALL never be repeated.
+
+#### Scenario: 7.1
+- **WHEN** retries is 2 and the first attempt of a read gets no reply and the second is answered
+- **THEN** the read SHALL return the second attempt's values as `ok`, exactly two requests SHALL have been sent for it, and a poll pass in which every block ends `ok` SHALL be `complete`.
+
+#### Scenario: 7.2
+- **WHEN** retries is 2 and all three attempts of a read get no reply
+- **THEN** the read SHALL end `failed` with reason `no_reply` after exactly three requests, and the poll pass SHALL go on to the next block.
+
+#### Scenario: 7.3
+- **WHEN** retries is 0 and a read gets no reply
+- **THEN** exactly one request SHALL be sent for it.
+
+#### Scenario: 7.4
+- **WHEN** an attempt ends in a gateway exception (0x0A or 0x0B) or a reply of the wrong length
+- **THEN** it SHALL be repeated like a missing reply, up to the configured retries.
+
+#### Scenario: 7.5
+- **WHEN** the pump answers a read with a Modbus exception, or the connection is lost
+- **THEN** the read SHALL NOT be repeated, and the existing handling (the exception is reported as `refused`; the loss backs off and reconnects) SHALL apply.
+
+#### Scenario: 7.6
+- **WHEN** a read is repeated
+- **THEN** the repeat SHALL start no earlier than the board's minimum gap after the failed attempt ended and after the quiet period that follows a failed read, and the request SHALL be the same block, with the same shape, as the first attempt.
+
+#### Scenario: 7.7
+- **WHEN** the client uses RTU framing and an attempt timed out
+- **THEN** the client SHALL reopen the connection before repeating, so that a late reply to the failed attempt cannot be taken as the answer to the repeat, and the repeat's reply SHALL count as confirmed.
+
+#### Scenario: 7.8
+- **WHEN** the read-back that follows a write gets no reply
+- **THEN** it SHALL be repeated like any read, and the write itself SHALL NOT be sent again, whatever the retries.
+
+#### Scenario: 7.9
+- **WHEN** a reconnect to a new address is requested while a read is being repeated
+- **THEN** the client SHALL let that read, including its repeats, finish before closing the old link.
+
+### Requirement: Timeout and retries of a running client (C8)
+A running client SHALL accept a new reply timeout and a new number of retries without being rebuilt.
+
+#### Scenario: 8.1
+- **WHEN** the retries are changed to a value from 0 to 5
+- **THEN** the next read SHALL use it, and the link SHALL stay open.
+
+#### Scenario: 8.2
+- **WHEN** the timeout is changed to a value from 0.2 to 30 seconds while a request is in flight
+- **THEN** the client SHALL let that request finish, SHALL close the link, and the next read SHALL open a new connection that uses the new timeout, without waiting for an earlier backoff.
+
+#### Scenario: 8.3
+- **WHEN** the timeout is outside 0.2 to 30 seconds or not a finite number, the retries are outside 0 to 5 or not an integer, or either is a boolean
+- **THEN** the client SHALL raise `ValueError` and SHALL keep its current values and its link.
+
+#### Scenario: 8.4
+- **WHEN** a client is built without a timeout or without retries
+- **THEN** it SHALL use a timeout of 0.5 seconds and 2 retries.
+
+### Requirement: Pausing a poll between blocks (C9)
+`poll()` SHALL be able to hand control to its caller after each block except the last, and SHALL read again any block that covers a register the caller wrote meanwhile.
+
+#### Scenario: 9.1
+- **WHEN** `poll()` is given a pause callback
+- **THEN** it SHALL await the callback after every block except the last, outside the client lock, so a write can take the lock between two blocks, and SHALL read the next block only after the callback returns.
+
+#### Scenario: 9.2
+- **WHEN** `poll()` is given no callback
+- **THEN** it SHALL behave exactly as before.
+
+#### Scenario: 9.3
+- **WHEN** the callback returns the keys of registers it wrote and the block covering one of them was already read in this poll
+- **THEN** `poll()` SHALL read that block again at once, with the board's request gap and the configured retries, and SHALL replace the earlier result with the new one in the snapshot, whatever the outcome of the write; if the new read fails, the registers of that block SHALL be absent from the snapshot and `complete` SHALL be false.
+
+#### Scenario: 9.4
+- **WHEN** the callback returns the key of a register whose block has not been read yet in this poll
+- **THEN** `poll()` SHALL read that block once, in its place in the plan.
+
+#### Scenario: 9.5
+- **WHEN** the callback returns several keys covered by the same block
+- **THEN** that block SHALL be read again once, and a key that is not in the poll plan SHALL be ignored.
+
+#### Scenario: 9.6
+- **WHEN** a block ends with the connection lost, or the gateway address changes during the poll
+- **THEN** `poll()` SHALL NOT call the callback for the remaining blocks and the existing handling (Scenarios 2.4 and 6.4) SHALL apply.
+
+#### Scenario: 9.7
+- **WHEN** the callback raises an exception
+- **THEN** `poll()` SHALL let it propagate and read no further block.
