@@ -847,3 +847,225 @@ async def test_a_poll_pass_spanning_a_gateway_change_is_discarded(tcp_opens):
     assert len(new.calls) == 0, "nothing of the void pass was read from the new gateway"
     fresh = await client.poll()
     assert fresh.complete and len(new.calls) == len(blocks)
+
+
+# ---- pausing a poll between blocks (C9) -----------------------------------------------------
+
+POWER_BLOCK = 0  # coil 0..48 holds `power`
+MODE_BLOCK = 3  # holding 0..3 holds `power_mode`
+COIL_KEYS = [r.key for r in M366.registers if r.table is C and r.poll and r.address < 48]
+OFF_PLAN_KEY = next(r.key for r in M366.registers if not M366.covered_by_poll(r))
+
+
+def script_with(inserts: dict[int, list], profile=M366):
+    """A full poll script with extra replies (a write's ack and read-back, a re-read) after given blocks."""
+    out = []
+    for i, block in enumerate(profile.poll_blocks):
+        out.append(reply_for(block))
+        out.extend(inserts.get(i, []))
+    return out
+
+
+def power_bits(on: bool):
+    return bits([on] + [False] * 47)
+
+
+def requests(rig):
+    return [(c.method, c.address) for c in rig.fake.calls]
+
+
+async def test_without_a_callback_the_poll_is_as_before():
+    """C9.2"""
+    plain = make_rig()
+    with_none = make_rig()
+    a = await plain.client.poll()
+    b = await with_none.client.poll(None)
+    assert requests(plain) == requests(with_none) and a.complete and b.complete and a.values == b.values
+
+
+async def test_the_callback_is_awaited_after_every_block_but_the_last():
+    """C9.1"""
+    rig = make_rig()
+    seen = []
+
+    async def pause():
+        seen.append(len(rig.fake.calls))
+        return []
+
+    snap = await rig.client.poll(pause)
+    assert seen == list(range(1, len(M366.poll_blocks))) and snap.complete
+    assert len(rig.fake.calls) == len(M366.poll_blocks)
+
+
+async def test_a_write_from_the_callback_is_sent_between_two_blocks_with_the_gap():
+    """C9.1"""
+    rig = make_rig(script=script_with({0: [ack(), power_bits(False), power_bits(False)]}))
+    done = []
+
+    async def pause():
+        if not done:
+            done.append(await rig.client.write("power", False))
+            return ["power"]
+        return []
+
+    await rig.client.poll(pause)
+    methods = [c.method for c in rig.fake.calls[:5]]
+    assert methods == ["read_coils", "write_coil", "read_coils", "read_coils", "read_discrete_inputs"]
+    for i in range(1, 5):
+        assert rig.fake.calls[i].time - rig.fake.ends[i - 1] == pytest.approx(GAP)
+
+
+@pytest.mark.parametrize(
+    "write_replies",
+    [
+        [ack(), power_bits(False)],  # confirmed
+        [ack(), power_bits(True)],  # mismatch
+        [no_reply()],  # failed
+    ],
+)
+async def test_a_written_block_read_earlier_is_read_again_and_the_second_reading_wins(write_replies):
+    """C9.3"""
+    rig = make_rig(script=script_with({0: [*write_replies, power_bits(False)]}))
+    done = []
+
+    async def pause():
+        if not done:
+            done.append(await rig.client.write("power", False))
+            return ["power"]
+        return []
+
+    snap = await rig.client.poll(pause)
+    assert snap.values["power"] is False and snap.complete  # the first reading said True
+    assert sum(1 for m, a in requests(rig) if m == "read_coils" and a == 0) == (3 if len(write_replies) == 2 else 2)
+
+
+async def test_a_failed_reread_leaves_the_registers_of_the_block_out():
+    """C9.3"""
+    rig = make_rig(script=script_with({0: [no_reply()]}))
+    done = []
+
+    async def pause():
+        if not done:
+            done.append(1)
+            return ["power"]
+        return []
+
+    snap = await rig.client.poll(pause)
+    assert not snap.complete and "power" not in snap.values
+    assert snap.blocks[POWER_BLOCK].outcome is Outcome.FAILED
+    assert "inlet_temp" in snap.values  # the other blocks are kept
+
+
+async def test_a_key_whose_block_comes_later_is_read_once_in_its_place():
+    """C9.4"""
+    rig = make_rig(script=script_with({0: [ack(), registers([0, 1, 2])]}))
+    done = []
+
+    async def pause():
+        if not done:
+            done.append(await rig.client.write("power_mode", 1))
+            return ["power_mode"]
+        return []
+
+    snap = await rig.client.poll(pause)
+    assert snap.complete and snap.values["power_mode"] == 1
+    # one read-back inside the write, one in the block's place; no re-read on top
+    assert sum(1 for m, a in requests(rig) if m == "read_holding_registers" and a == 0) == 2
+
+
+async def test_several_keys_of_one_block_cause_one_reread_and_unknown_keys_are_ignored():
+    """C9.5"""
+    assert len(COIL_KEYS) >= 2
+    rig = make_rig(script=script_with({0: [power_bits(False)]}))
+    done = []
+
+    async def pause():
+        if not done:
+            done.append(1)
+            return [*COIL_KEYS[:2], "no_such_key", OFF_PLAN_KEY]
+        return []
+
+    snap = await rig.client.poll(pause)
+    assert snap.complete
+    assert sum(1 for m, a in requests(rig) if m == "read_coils" and a == 0) == 2
+    assert len(rig.fake.calls) == len(M366.poll_blocks) + 1
+
+
+async def test_after_a_lost_connection_the_callback_is_not_called_again():
+    """C9.6"""
+    script = full_poll_script()
+    script[2] = lost()
+    rig = make_rig(script=script)
+    seen = []
+
+    async def pause():
+        seen.append(len(rig.fake.calls))
+        return []
+
+    snap = await rig.client.poll(pause)
+    assert seen == [1, 2] and not snap.complete
+    assert len(rig.fake.calls) == 3
+    assert all(r.reason is FailReason.CONNECTION_LOST for r in snap.blocks[2:])
+
+
+async def test_after_an_address_change_the_callback_is_not_called_again():
+    """C9.6"""
+    rig = make_rig()
+    seen = []
+
+    async def pause():
+        seen.append(1)
+        if len(seen) == 1:
+            await rig.client.reconnect("other", 502)
+        return []
+
+    snap = await rig.client.poll(pause)
+    assert seen == [1] and not snap.values and not snap.complete
+    assert len(rig.fake.calls) == 1
+
+
+async def test_an_exception_from_the_callback_propagates_and_no_block_is_read():
+    """C9.7"""
+    rig = make_rig()
+
+    async def pause():
+        raise RuntimeError("boom")
+
+    with pytest.raises(RuntimeError, match="boom"):
+        await rig.client.poll(pause)
+    assert len(rig.fake.calls) == 1
+
+
+async def test_a_lost_connection_during_a_re_read_leaves_no_older_reading_of_the_other_written_blocks():
+    """C9.3, C9.6: two written blocks were read earlier; the first re-read loses the connection, so the
+    second must not keep its reading from before the write."""
+    rig = make_rig(script=script_with({4: [lost()]}))
+    seen = []
+
+    async def pause():
+        seen.append(len(rig.fake.calls))
+        return ["power", "operating_mode"] if len(seen) == 5 else []  # coil block 0 and holding block 3
+
+    snap = await rig.client.poll(pause)
+    assert not snap.complete
+    assert snap.blocks[0].reason is FailReason.CONNECTION_LOST  # re-read, lost
+    assert snap.blocks[3].reason is FailReason.CONNECTION_LOST  # not re-read, and not its older reading
+    assert "power" not in snap.values and "operating_mode" not in snap.values
+    assert len(rig.fake.calls) == 6  # five blocks and the one re-read that lost the connection; nothing more
+
+
+async def test_a_re_read_is_not_sent_after_an_address_change_made_by_the_callback():
+    """C9.3, C9.6"""
+    rig = make_rig()
+    seen = []
+
+    async def pause():
+        seen.append(1)
+        if len(seen) == 1:
+            await rig.client.reconnect("other", 502)
+            return ["power"]
+        return []
+
+    snap = await rig.client.poll(pause)
+    assert seen == [1] and not snap.values and not snap.complete
+    assert len(rig.fake.calls) == 1  # the block read before the change; no re-read, no later block

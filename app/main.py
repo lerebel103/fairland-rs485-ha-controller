@@ -21,7 +21,7 @@ from app.ha.settings import DEFAULT_PORT, SettingsHandler
 from app.log_throttle import LogThrottle
 from app.modbus import codec
 from app.modbus.boards import get_profile
-from app.modbus.client import ModbusClient
+from app.modbus.client import BetweenBlocks, ModbusClient
 from app.modbus.client import PollSnapshot as ClientSnapshot
 from app.modbus.faults import FAULT_BLOCK_SIZE, decode_faults
 from app.modbus.model import BoardProfile, Table
@@ -79,10 +79,10 @@ class TimedClient:
         self._monotonic = monotonic
         self.last_poll_duration_s = 0.0
 
-    async def poll(self) -> ClientSnapshot:
+    async def poll(self, between_blocks: BetweenBlocks | None = None) -> ClientSnapshot:
         started = self._monotonic()
         try:
-            return await self._client.poll()
+            return await self._client.poll(between_blocks)
         finally:
             self.last_poll_duration_s = self._monotonic() - started
 
