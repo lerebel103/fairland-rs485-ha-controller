@@ -23,6 +23,9 @@ class Keys:
     RECONNECT_FAILED = "settings_reconnect_failed"
     HOST_MISSING = "gateway_host_missing"
     INTERVAL_RANGE = "poll_interval_out_of_range"
+    TIMEOUT_RANGE = "modbus_timeout_out_of_range"
+    RETRIES_RANGE = "modbus_retries_out_of_range"
+    APPLY_FAILED = "settings_apply_failed"
     # control handler
     CONTROL_INVALID = "control_invalid"
     CONTROL_UNKNOWN = "control_unknown"

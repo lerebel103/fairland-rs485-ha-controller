@@ -2,7 +2,7 @@
 
 ## Purpose
 
-Lets the maintainer view and change the RS485 gateway host, port and the poll interval from the Home Assistant device page, as text inputs in the configuration section, so a changed gateway needs no file edit and the settings stay off ordinary dashboards. A reference such as "Scenario 2.1" means scenario 2.1 of requirement S2.
+Lets the maintainer view and change the RS485 gateway host, port, the poll interval, the Modbus reply timeout and the number of read retries from the Home Assistant device page, as text inputs in the configuration section, so a changed gateway needs no file edit and the settings stay off ordinary dashboards. A reference such as "Scenario 2.1" means scenario 2.1 of requirement S2.
 
 ## Requirements
 

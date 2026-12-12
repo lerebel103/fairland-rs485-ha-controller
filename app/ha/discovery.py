@@ -21,6 +21,8 @@ SETTING_FIELDS: dict[str, dict[str, Any]] = {
     "gateway_host": {"min": 1, "max": 253, "pattern": HOST_PATTERN},
     "gateway_port": {"mode": "box", "min": 1, "max": 65535, "step": 1},
     "poll_interval": {"mode": "box", "min": 1, "max": 30, "step": 1},
+    "modbus_timeout": {"mode": "box", "min": 0.2, "max": 30, "step": 0.1},
+    "modbus_retries": {"mode": "box", "min": 0, "max": 5, "step": 1},
 }
 ORIGIN_NAME = "Fairland RS485 HA controller"
 MANUFACTURER = "LeRebel103"  # who makes this software (the pump is built by Fairland; see the model)

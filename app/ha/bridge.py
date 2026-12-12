@@ -34,7 +34,7 @@ from app.ha.discovery import (
 )
 from app.ha.keys import Keys
 from app.ha.ports import PollSnapshot, SettingsPort
-from app.ha.settings import INTERVAL, SettingsHandler
+from app.ha.settings import INTERVAL, RETRIES, TIMEOUT, SettingsHandler
 from app.ha.state import (
     Diagnostics,
     Message,
@@ -221,7 +221,9 @@ class HaBridge:
         self._rng = rng
         self._backoff = backoff
         self._will = Will(topics.app_availability(node), "offline", 1, True)
-        self._commands = {topics.setting_command(node, key) for key in ("gateway_host", "gateway_port", INTERVAL)}
+        self._commands = {
+            topics.setting_command(node, key) for key in ("gateway_host", "gateway_port", INTERVAL, TIMEOUT, RETRIES)
+        }
         self._slot: PollSnapshot | None = None
         self._latest: PollSnapshot | None = None  # the newest offered pass, merged with later read-backs
         self._event = asyncio.Event()

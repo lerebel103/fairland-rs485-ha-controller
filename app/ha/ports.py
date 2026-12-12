@@ -29,14 +29,18 @@ class SettingsPort(Protocol):
     gateway_host: str | None
     gateway_port: int
     poll_interval_s: int
+    modbus_timeout: float
+    modbus_retries: int
 
-    def update(self, **changes: str | int) -> None:
+    def update(self, **changes: str | int | float) -> None:
         """Apply and schedule debounced persistence. Raise `SettingRejectedError` if the store refuses the value."""
         ...
 
 
 class GatewayPort(Protocol):
     async def reconnect(self, host: str, port: int) -> None: ...
+    async def set_timeout(self, seconds: float) -> None: ...
+    def set_retries(self, retries: int) -> None: ...
 
 
 class CommandRejectedError(Exception):

@@ -266,5 +266,7 @@ def build_catalogue(profile: BoardProfile) -> tuple[EntitySpec, ...]:
         _extra("gateway_host", "text", "Gateway host", category=cfg),
         _extra("gateway_port", "number", "Gateway port", category=cfg),
         _extra("poll_interval", "number", "Poll interval", unit="s", category=cfg),
+        _extra("modbus_timeout", "number", "Modbus timeout", unit="s", category=cfg),
+        _extra("modbus_retries", "number", "Modbus retries", category=cfg),
     ]
     return tuple(entities)
