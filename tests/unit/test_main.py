@@ -172,7 +172,7 @@ async def test_timed_client_records_the_poll_duration_and_delegates():
     class Inner:
         connected = True
 
-        async def poll(self):
+        async def poll(self, between_blocks=None):
             return "snapshot"
 
     timed = TimedClient(Inner(), monotonic=lambda: next(ticks))
@@ -277,7 +277,7 @@ class FakeClient:
         raw = int(value)
         return WriteResult(key, WriteStatus.CONFIRMED, raw, read_back=raw)
 
-    async def poll(self):
+    async def poll(self, between_blocks=None):
         if self.fail:
             raise RuntimeError("bus down")
         return PollSnapshot(
@@ -785,3 +785,152 @@ def test_main_configures_logging_from_the_environment(monkeypatch, tmp_path):
     monkeypatch.setattr(app_main, "configure_logging", lambda env=None: seen.append(env))
     assert main(["--config", str(tmp_path / "missing.yaml")]) == 1
     assert seen == [None]
+
+
+# ---- commands-between-blocks: a write made during a pass reaches the bridge once (L8.5, L8.6) ------------
+
+
+def _loop_config():
+    from app.config import BrokerConfig, Config, ControlConfig, ModbusConfig
+
+    return Config(
+        broker=BrokerConfig(host="localhost", port=1883, username=None, password=None),
+        modbus=ModbusConfig(mode="tcp", host="localhost", port=4196, unit_id=1, framing="TCP", timeout=3),
+        board_profile_key="mwh366",
+        control=ControlConfig(poll_interval_s=10.0, heating_target_c=28.0, cooling_target_c=20.0),
+    )
+
+
+def _loop_state():
+    from app.state import AppState, ConnectionState, ControlSettings
+
+    return AppState(
+        poll_snapshot=None,
+        settings=ControlSettings(poll_interval_s=10.0, heating_target_c=28.0, cooling_target_c=20.0),
+        connection_state=ConnectionState.DISCONNECTED,
+        last_write=None,
+        updated_at=NOW,
+    )
+
+
+class _OrderedBridge:
+    """Records, in order, what the bridge is offered."""
+
+    def __init__(self) -> None:
+        self.events: list[tuple[str, dict]] = []
+
+    def offer(self, snapshot):
+        self.events.append(("snapshot", dict(snapshot.values)))
+
+    def offer_values(self, values):
+        self.events.append(("values", dict(values)))
+
+
+def _three_sleeps_then_block():
+    """A sleep_fn that returns at once twice (start, after poll 1) and then waits for good."""
+    calls = []
+
+    async def sleep(seconds):
+        calls.append(seconds)
+        if len(calls) >= 3:
+            await asyncio.Event().wait()
+
+    return sleep
+
+
+async def test_a_mismatch_written_during_a_pass_is_logged_and_offered_once(caplog):
+    """L8.6: the notification after the pass does not report the write again."""
+    from app.control import PollLoop
+    from app.main import feed_bridge
+
+    class Client(FakeClient):
+        polls = 0
+
+        async def poll(self, between_blocks=None):
+            Client.polls += 1
+            if Client.polls == 2:
+                loop.enqueue_command("power_mode", 3)
+            if between_blocks is not None:
+                await between_blocks()
+            return await super().poll()
+
+        async def write(self, key, value):
+            return WriteResult(key, WriteStatus.MISMATCH, 3, read_back=0)
+
+    Client.polls = 0
+    bridge = _OrderedBridge()
+    loop = PollLoop(Client(), _loop_config(), _loop_state(), sleep_fn=_three_sleeps_then_block())
+    loop.on_state_changed(feed_bridge(bridge, M366, TimedClient(object())))
+    with caplog.at_level(logging.INFO):
+        task = asyncio.create_task(loop.run())
+        for _ in range(500):
+            if len([e for e in bridge.events if e[0] == "snapshot"]) == 2:
+                break
+            await asyncio.sleep(0.001)
+        await loop.stop()
+        await task
+    assert [e[0] for e in bridge.events] == ["snapshot", "values", "snapshot"]
+    assert [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING] == [
+        "write to power_mode ended mismatch"
+    ]
+
+
+async def test_a_power_command_mid_pass_is_written_between_blocks_and_the_pass_shows_the_new_state():
+    """L8.1, L8.5, L8.6, end to end on a real client with a fake link."""
+    from app.control import PollLoop
+    from app.main import feed_bridge
+    from app.modbus.client import ModbusClient
+    from tests.unit.fakes import FakeClock, FakeWritableClient, ack, bits, registers
+
+    def reply(block):
+        if block.table in (Table.COIL, Table.DISCRETE_INPUT):
+            return bits([i == 0 for i in range(block.count)])  # power on
+        return registers([block.start + i for i in range(block.count)])
+
+    plan = M366.poll_blocks
+    power_off = bits([False] * 48)
+    script = [reply(b) for b in plan]  # poll 1
+    for i, block in enumerate(plan):  # poll 2: the command arrives while block 1 is read
+        script.append(reply(block))
+        if i == 1:
+            script += [ack(), power_off, power_off]  # the write, its read-back, the re-read of block 0
+    clock = FakeClock()
+    fake_link = FakeWritableClient(clock, script)
+    bridge = _OrderedBridge()
+    holder = {}
+
+    def on_request(index):
+        if index == len(plan) + 1:  # the second request of poll 2
+            holder["loop"].enqueue_command("power", False)
+
+    fake_link._on_request = on_request
+
+    async def connector():
+        return fake_link
+
+    client = ModbusClient(M366, connector=connector, sleep=clock.sleep, monotonic=clock.monotonic, now=lambda: NOW)
+    timed = TimedClient(client, monotonic=clock.monotonic)
+    loop = PollLoop(timed, _loop_config(), _loop_state(), sleep_fn=_three_sleeps_then_block())
+    holder["loop"] = loop
+    loop.on_state_changed(feed_bridge(bridge, M366, timed))
+    task = asyncio.create_task(loop.run())
+    for _ in range(1000):
+        if len([e for e in bridge.events if e[0] == "snapshot"]) == 2:
+            break
+        await asyncio.sleep(0.001)
+    await loop.stop()
+    await task
+    kinds = [e[0] for e in bridge.events]
+    assert kinds == ["snapshot", "values", "snapshot"]
+    assert bridge.events[0][1]["power"] is True
+    assert bridge.events[1][1] == {"power": False}  # offered before the pass ended
+    assert bridge.events[2][1]["power"] is False  # never the old reading
+    sent = [(c.method, c.address) for c in fake_link.calls[len(plan) : len(plan) + 6]]
+    assert sent == [
+        ("read_coils", 0),
+        ("read_discrete_inputs", 0),
+        ("write_coil", 0),
+        ("read_coils", 0),
+        ("read_coils", 0),
+        ("read_discrete_inputs", 48),
+    ]

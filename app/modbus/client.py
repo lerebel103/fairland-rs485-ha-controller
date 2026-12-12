@@ -15,7 +15,7 @@ import asyncio
 import logging
 import math
 import time
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Collection, Mapping
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from enum import StrEnum
@@ -65,6 +65,7 @@ class ModbusLink(Protocol):
 
 
 Connector = Callable[[], Awaitable[ModbusLink]]
+BetweenBlocks = Callable[[], Awaitable[Collection[str]]]  # awaited between blocks; returns the keys it wrote
 
 REFUSED = "refused"  # `WriteResult.reason` when the pump answered a write with an exception
 
@@ -240,11 +241,16 @@ class ModbusClient:
             self._flush_stale_stream()
             return await self._read_locked(_spec(block))
 
-    async def poll(self) -> PollSnapshot:
+    async def poll(self, between_blocks: BetweenBlocks | None = None) -> PollSnapshot:
         """Read every block of the poll plan, in order, and return what answered cleanly.
 
         A `reconnect` during the pass makes the whole pass void: its readings came from two
         gateways, so none is returned and the rest of the pass is not read.
+
+        `between_blocks`, when given, is awaited after every block except the last (outside the
+        lock, so a write can be sent then). It returns the keys of the registers it wrote; the
+        block covering each one that was already read in this pass is read again, so the snapshot
+        never holds a reading older than the write (spec C9).
         """
         taken_at = self._now()
         async with self._lock:
@@ -252,7 +258,8 @@ class ModbusClient:
         changes = self._address_changes
         results: list[BlockResult] = []
         lost = False
-        for block in self._profile.poll_blocks:
+        blocks = self._profile.poll_blocks
+        for i, block in enumerate(blocks):
             spec = _spec(block)
             if lost:
                 results.append(_failed(spec, FailReason.CONNECTION_LOST))
@@ -264,9 +271,34 @@ class ModbusClient:
                     result = await self._read_locked(spec)
             lost = result.reason is FailReason.CONNECTION_LOST
             results.append(result)
+            if between_blocks is None or lost or i == len(blocks) - 1 or self._address_changes != changes:
+                continue
+            written = await between_blocks()  # outside self._lock: a write takes it
+            # A block after this one is read later, in its place, so it already comes after the write.
+            again = sorted({j for key in written if (j := self._covering_index(key)) is not None and j <= i})
+            for n, j in enumerate(again):
+                async with self._lock:
+                    if self._address_changes != changes:
+                        break  # the whole pass is voided below
+                    results[j] = await self._read_locked(_spec(blocks[j]))
+                lost = lost or results[j].reason is FailReason.CONNECTION_LOST
+                if lost:
+                    # The link is gone: a block still waiting for its re-read must not keep the reading
+                    # taken before the write (C9.3), so it is reported like the blocks never sent (C9.6).
+                    for k in again[n + 1 :]:
+                        results[k] = _failed(_spec(blocks[k]), FailReason.CONNECTION_LOST)
+                    break
         if self._address_changes != changes:
-            results = [_failed(_spec(block), FailReason.CONNECTION_LOST) for block in self._profile.poll_blocks]
+            results = [_failed(_spec(block), FailReason.CONNECTION_LOST) for block in blocks]
         return self._snapshot(results, taken_at)
+
+    def _covering_index(self, key: str) -> int | None:
+        """Plan index of the block covering this register; None for an unknown key or one off the plan."""
+        try:
+            block = self._profile.poll_block_for(self._profile.register(key))
+        except KeyError:
+            return None
+        return None if block is None else self._profile.poll_blocks.index(block)
 
     def _snapshot(self, results: list[BlockResult], taken_at: datetime) -> PollSnapshot:
         values: dict[str, int | bool] = {}

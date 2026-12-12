@@ -458,7 +458,7 @@ class GatedClient:
         self.in_write = asyncio.Event()
         self.poll_error: Exception | None = None
 
-    async def poll(self):
+    async def poll(self, between_blocks=None):
         self.polls += 1
         self.in_poll.set()
         if self.hang:
@@ -806,8 +806,8 @@ class TestCommandsWakeTheWait:
         assert client.polls == 1
         await finish(loop, task)
 
-    async def test_a_command_during_a_poll_is_written_when_it_ends(self, config):
-        """L1.7"""
+    async def test_a_command_during_the_last_block_of_a_poll_is_written_when_it_ends(self, config):
+        """L1.7: a command queued during the last block is written when the poll ends (earlier blocks: L8.1)"""
         client = GatedClient()
         client.poll_gate = asyncio.Event()
         loop, client, sleeper, _, task = await started(config, client)
@@ -872,9 +872,9 @@ class WritesAdvanceClock(GatedClient):
         self._clock, self._per_write = clock, per_write
         self.writes_at_poll: list[int] = []
 
-    async def poll(self):
+    async def poll(self, between_blocks=None):
         self.writes_at_poll.append(len(self.writes))
-        return await super().poll()
+        return await super().poll(between_blocks)
 
     async def write(self, key, value):
         self._clock.now += self._per_write
@@ -914,13 +914,13 @@ class SlowPollClient(GatedClient):
         self._poll_s = poll_s
         self.poll_starts: list[float] = []
 
-    async def poll(self):
+    async def poll(self, between_blocks=None):
         self.poll_starts.append(self._clock.now)
         if self._durations is not None:
             self._clock.now += self._durations.pop(0) if self._durations else 0.0
         else:
             self._clock.now += self._poll_s
-        return await super().poll()
+        return await super().poll(between_blocks)
 
 
 async def scheduled(config, poll_s, interval=10.0):
@@ -1019,8 +1019,8 @@ class ChangesIntervalDuringPoll(SlowPollClient):
         self.loop = None
         self._config, self._new = config, new_interval
 
-    async def poll(self):
-        result = await super().poll()
+    async def poll(self, between_blocks=None):
+        result = await super().poll(between_blocks)
         if len(self.poll_starts) == 1:
             self.loop._on_config_update(self._config, with_interval(self._config, self._new))
         return result
@@ -1120,7 +1120,7 @@ class TestStartToStartReview:
         """Safety review finding 5."""
 
         class RaisingSlowPoll(SlowPollClient):
-            async def poll(self):
+            async def poll(self, between_blocks=None):
                 self.poll_starts.append(self._clock.now)
                 self.polls += 1
                 if self.polls == 1:
@@ -1169,7 +1169,7 @@ class TestReviewRoundTwo:
 
     async def test_an_interval_change_during_a_raising_poll_is_not_lost(self, config):
         class RaisingChange(SlowPollClient):
-            async def poll(self):
+            async def poll(self, between_blocks=None):
                 self.polls += 1
                 self.poll_starts.append(self._clock.now)
                 if self.polls == 1:
@@ -1219,3 +1219,254 @@ async def test_commands_arriving_during_the_post_poll_drain_wait_for_the_next_po
     assert client.writes == [("power_mode", 0), ("power_mode", 2)]  # the refills stay queued
     client.poll_gate.set()
     await finish(loop, task)
+
+
+# ---- commands-between-blocks: commands are written between the blocks of a poll (L8) ------------
+
+
+class BlockwiseClient(GatedClient):
+    """A client whose poll reads `blocks` blocks and awaits the loop's callback between them, as the real one does.
+
+    Block 0 reads `power`; a key the callback reports as written is read again, like the real client's re-read.
+    """
+
+    def __init__(self, blocks: int = 5):
+        super().__init__()
+        self.blocks = blocks
+        self.events: list[tuple] = []
+        self.device: dict[str, int | bool] = {"power": False}
+        self.on_block = None  # async (poll number, block index) called after each block is read
+        self.on_write = None  # async (key, value) called when a write starts
+        self.write_outcome = None  # callable(key, value) -> WriteResult or raises
+        self.skip_callback_after: int | None = None  # a lost connection: no callback after this block
+
+    async def poll(self, between_blocks=None):
+        self.polls += 1
+        self.in_poll.set()
+        seen = None
+        for i in range(self.blocks):
+            self.events.append(("block", self.polls, i))
+            if i == 0:
+                seen = self.device["power"]
+            if self.on_block is not None:
+                await self.on_block(self.polls, i)
+            if self.skip_callback_after is not None and i >= self.skip_callback_after:
+                continue
+            if i < self.blocks - 1 and between_blocks is not None:
+                written = await between_blocks()
+                self.events.append(("gap", self.polls, i, tuple(written)))
+                if "power" in written:
+                    seen = self.device["power"]
+        self.events.append(("poll_end", self.polls))
+        return make_snapshot({"power": seen})
+
+    async def write(self, key, value):
+        self.events.append(("write", key, value))
+        if self.on_write is not None:
+            await self.on_write(key, value)
+        if self.write_outcome is not None:
+            return self.write_outcome(key, value)
+        self.device[key] = value
+        self.writes.append((key, value))
+        return WriteResult(key=key, status=WriteStatus.CONFIRMED, written=int(value), read_back=int(value))
+
+
+async def second_poll(config, client, hook=None):
+    """Start a loop on `client`, finish poll 1 and let poll 2 begin with `hook` installed. Returns the handles."""
+    loop, client, sleeper, clock, task = await started(config, client)
+    await until(lambda: len(sleeper.calls) == 1)
+    sleeper.release()
+    await until(lambda: ("poll_end", 1) in client.events and len(sleeper.calls) == 2)
+    if hook is not None:
+        client.on_block = hook(loop)
+    sleeper.release()
+    return loop, client, sleeper, clock, task
+
+
+class TestCommandsBetweenBlocks:
+    async def test_a_command_queued_during_block_3_is_written_before_block_4(self, config):
+        """L8.1"""
+
+        def hook(loop):
+            async def on_block(poll, i):
+                if poll == 2 and i == 2:
+                    loop.enqueue_command("power", True)
+
+            return on_block
+
+        client = BlockwiseClient(blocks=6)
+        loop, client, sleeper, _, task = await second_poll(config, client, hook)
+        seen = []
+        loop.on_state_changed(lambda old, new: seen.append("write" if new.last_write is not old.last_write else "poll"))
+        await until(lambda: ("poll_end", 2) in client.events)
+        second = [e for e in client.events if len(e) > 1 and e[1] == 2 or e[0] == "write"]
+        order = [e[0] if e[0] != "block" else f"b{e[2]}" for e in second if e[0] in ("block", "write", "poll_end")]
+        assert order == ["b0", "b1", "b2", "write", "b3", "b4", "b5", "poll_end"]
+        await until(lambda: "poll" in seen)
+        assert seen == ["write", "poll"]  # the read-back reached the subscribers before the poll ended
+        assert loop.get_state().poll_snapshot.values["power"] is True
+        await finish(loop, task)
+
+    async def test_a_command_queued_during_the_first_poll_waits_for_it(self, config):
+        """L8.2"""
+        client = BlockwiseClient(blocks=4)
+
+        async def on_block(poll, i):
+            if poll == 1 and i == 1:
+                loop.enqueue_command("power", True)
+
+        client.on_block = on_block
+        loop, client, sleeper, _, task = await started(config, client)
+        await until(lambda: len(sleeper.calls) == 1)
+        sleeper.release()
+        await until(lambda: ("write", "power", True) in client.events)
+        assert client.events.index(("poll_end", 1)) < client.events.index(("write", "power", True))
+        await finish(loop, task)
+
+    async def test_commands_queued_before_a_gap_are_written_in_fifo_order_and_later_ones_wait(self, config):
+        """L8.3"""
+        client = BlockwiseClient(blocks=4)
+        extra = []
+
+        async def on_write(key, value):
+            if not extra:
+                extra.append(1)
+                loop.enqueue_command("power_mode", 9)  # arrives while the gap's writes are going on
+
+        client.on_write = on_write
+
+        def hook(lp):
+            async def on_block(poll, i):
+                if poll == 2 and i == 0:
+                    lp.enqueue_commands([("power", True), ("operating_mode", 1), ("power_mode", 2)])
+
+            return on_block
+
+        loop, client, sleeper, _, task = await second_poll(config, client, hook)
+        await until(lambda: ("poll_end", 2) in client.events)
+        writes = [(e[1], e[2]) for e in client.events if e[0] == "write"]
+        assert writes == [("power", True), ("operating_mode", 1), ("power_mode", 2), ("power_mode", 9)]
+        gaps = [e for e in client.events if e[0] == "gap" and e[1] == 2]
+        assert gaps[0][3] == ("power", "operating_mode", "power_mode") and gaps[1][3] == ("power_mode",)
+        await finish(loop, task)
+
+    @pytest.mark.parametrize("outcome", ["mismatch", "failed", "raises"])
+    async def test_a_bad_write_is_recorded_and_the_poll_goes_on(self, config, outcome):
+        """L8.4"""
+        client = BlockwiseClient(blocks=4)
+
+        def write_outcome(key, value):
+            if outcome == "raises":
+                raise RuntimeError("bus down")
+            status = WriteStatus.MISMATCH if outcome == "mismatch" else WriteStatus.FAILED
+            return WriteResult(
+                key=key,
+                status=status,
+                written=1,
+                read_back=0 if outcome == "mismatch" else None,
+                reason=None if outcome == "mismatch" else "no_reply",
+            )
+
+        client.write_outcome = write_outcome
+
+        def hook(lp):
+            async def on_block(poll, i):
+                if poll == 2 and i == 0:
+                    lp.enqueue_command("power", True)
+
+            return on_block
+
+        loop, client, sleeper, _, task = await second_poll(config, client, hook)
+        await until(lambda: ("poll_end", 2) in client.events)
+        state = loop.get_state()
+        assert state.last_write.result == ("mismatch" if outcome == "mismatch" else "failed")
+        assert state.write_error_count == (0 if outcome == "mismatch" else 1)
+        assert [e[2] for e in client.events if e[0] == "block" and e[1] == 2] == [0, 1, 2, 3]
+        assert client.writes == [] or outcome == "mismatch"  # nothing is repeated
+        assert sum(1 for e in client.events if e[0] == "write") == 1
+        await finish(loop, task)
+
+    async def test_the_poll_end_snapshot_holds_the_post_write_reading_and_the_write_is_notified_once(self, config):
+        """L8.5, L8.6"""
+        client = BlockwiseClient(blocks=4)
+
+        def hook(lp):
+            async def on_block(poll, i):
+                if poll == 2 and i == 1:
+                    lp.enqueue_command("power", True)
+
+            return on_block
+
+        loop, client, sleeper, _, task = await second_poll(config, client, hook)
+        notes = []
+        loop.on_state_changed(lambda old, new: notes.append(new.last_write is not old.last_write))
+        await until(lambda: ("poll_end", 2) in client.events)
+        await until(lambda: len(notes) >= 2)
+        assert loop.get_state().poll_snapshot.values["power"] is True  # block 0 was read before the write
+        assert notes == [True, False]  # one write notification, then the poll's own
+        await finish(loop, task)
+
+    async def test_stop_during_the_poll_starts_no_further_command(self, config):
+        """L8.7"""
+        client = BlockwiseClient(blocks=4)
+
+        def hook(lp):
+            async def on_block(poll, i):
+                if poll == 2 and i == 1:
+                    lp.enqueue_command("power", True)
+                    asyncio.create_task(lp.stop())
+                    await asyncio.sleep(0)
+
+            return on_block
+
+        loop, client, sleeper, _, task = await second_poll(config, client, hook)
+        await asyncio.wait_for(task, timeout=2)
+        assert not [e for e in client.events if e[0] == "write"]
+        assert ("poll_end", 2) in client.events
+
+    async def test_a_lost_connection_applies_no_command_until_the_poll_ends(self, config):
+        """L8.9"""
+        client = BlockwiseClient(blocks=5)
+
+        def hook(lp):
+            async def on_block(poll, i):
+                if poll == 2 and i == 1:
+                    client.connected = False
+                    client.skip_callback_after = 1
+                    lp.enqueue_command("power", True)
+
+            return on_block
+
+        loop, client, sleeper, _, task = await second_poll(config, client, hook)
+        await until(lambda: ("write", "power", True) in client.events)
+        assert client.events.index(("poll_end", 2)) < client.events.index(("write", "power", True))
+        await finish(loop, task)
+
+    async def test_a_poll_lengthened_by_writes_is_followed_at_once_by_the_next(self, config):
+        """L8.8"""
+        client = BlockwiseClient(blocks=4)
+        holder = {}
+
+        async def on_write(key, value):
+            holder["clock"].now += 15.0  # the write takes longer than the interval
+
+        client.on_write = on_write
+
+        def hook(lp):
+            async def on_block(poll, i):
+                if poll == 2 and i == 0:
+                    lp.enqueue_command("power", True)
+
+            return on_block
+
+        loop, client, sleeper, clock, task = await started(config, client)
+        holder["clock"] = clock
+        await until(lambda: len(sleeper.calls) == 1)
+        sleeper.release()
+        await until(lambda: ("poll_end", 1) in client.events and len(sleeper.calls) == 2)
+        client.on_block = hook(loop)
+        sleeper.release()
+        # Poll 3 ran although the second wait was released only once: no wait followed the overrun
+        await until(lambda: ("poll_end", 3) in client.events and len(sleeper.calls) == 3)
+        assert client.polls == 3 and sleeper.calls == [10.0, 10.0, 10.0]
+        await finish(loop, task)
