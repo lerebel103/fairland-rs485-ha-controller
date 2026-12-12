@@ -70,7 +70,7 @@ Scenario numbers: `C` is `specs/modbus-client/spec.md`, `R` is `specs/modbus-con
 ## 4. Docs and review
 
 - [x] 4.1 Update `docs/modbus-map.md`, `docs/design-decisions.md` (dated entry, including the untested 0.5 s default) and `docs/config-updates.md` (updatable table and non-updatable list), document `LOG_LEVEL` in `README.md` (where the setup is described; `docs/dev-workflow.md` lists no environment variables), and grep `README.md` and `docs/` for any other mention of the 3 s timeout or the three settings and fix it. Edit the Purpose of `openspec/specs/connection-settings/spec.md` to name the five settings. Verify: `make check` (includes the Modbus map doc check) and `grep -rn "timeout" docs/config-updates.md` shows the new rows.
-- [ ] 4.2 Run `make check` and `npx -y @fission-ai/openspec@latest validate modbus-timeout-retries --strict`, then `code-reviewer` and `safety-reviewer` once each from `.claude/agents/`, and fix what they find in at most one follow-up round. Verify: both commands succeed and the reviews report no blocking finding.
+- [x] 4.2 Run `make check` and `npx -y @fission-ai/openspec@latest validate modbus-timeout-retries --strict`, then `code-reviewer` and `safety-reviewer` once each from `.claude/agents/`, and fix what they find in at most one follow-up round. Verify: both commands succeed and the reviews report no blocking finding.
 
 ## Workflow follow-up
 
