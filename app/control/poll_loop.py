@@ -108,6 +108,9 @@ class PollLoop:
         3. Call client.poll()
         4. Update state.poll_snapshot and notify subscribers
         5. Apply the commands queued during the poll (each write notifies subscribers itself)
+
+        Once a first poll has completed, commands queued during a poll are applied between its
+        blocks (L8), so one waits for the block in progress, not for the rest of the pass.
         """
         self._shutdown = False  # Reset shutdown flag to allow restart
         self._wake.clear()
@@ -141,12 +144,13 @@ class PollLoop:
 
                 # Poll the pump. stop() does not cancel this: an active poll or write runs to the end
                 # (bounded by stop_timeout_s) so that a write accepted by the pump keeps its read-back.
-                old_state = self._state
                 self._cycle_start = self._monotonic()
                 next_start = self._cycle_start + self._poll_interval_s
                 try:
-                    snapshot = await self._client.poll()
+                    snapshot = await self._client.poll(self._between_blocks)
                 except Exception as e:
+                    # Taken after the poll: it already holds the writes made between its blocks (L8.6)
+                    old_state = self._state
                     self._throttle.error(
                         POLL_RAISED, "Poll failed with exception: %s: %s", type(e).__name__, safe_text(e)
                     )
@@ -157,6 +161,7 @@ class PollLoop:
                     continue
 
                 self._throttle.clear(POLL_RAISED)
+                old_state = self._state  # includes the writes made during the poll, which were notified then (L8.6)
 
                 # Update poll snapshot and connection state; read self._state after the await so a
                 # config update received during the poll is kept
@@ -340,9 +345,15 @@ class PollLoop:
 
         return replace(new_state, poll_error_count=poll_error_count)
 
-    async def _apply_commands(self, between_polls: bool = False) -> None:
+    async def _between_blocks(self) -> list[str]:
+        """Called by client.poll() between two blocks: write what is queued, return the keys attempted."""
+        if self._shutdown or not self._command_queue or self._state.poll_snapshot is None:
+            return []  # stop() requested, nothing queued, or the first poll (L8.2, L8.7)
+        return await self._apply_commands()
+
+    async def _apply_commands(self, between_polls: bool = False) -> list[str]:
         """
-        Apply all queued commands via client.write().
+        Apply all queued commands via client.write(); returns the keys it attempted.
 
         Each result is merged into the loop's latest state once its write returns, not into a
         copy taken before the await, so a config update received during the write (or made by a
@@ -351,13 +362,15 @@ class PollLoop:
         # Only the commands queued now: later arrivals wait for the next drain, so a steady stream
         # cannot hold back the next poll and the availability check.
         pending = len(self._command_queue)
+        attempted: list[str] = []
         while self._command_queue and pending > 0:
             pending -= 1
             # Between polls only until the next poll is due, recomputed before each write so an
             # interval change made during a write applies to the rest of the burst.
             if between_polls and self._monotonic() >= self._cycle_start + self._poll_interval_s:
-                return  # the rest follows that poll
+                return attempted  # the rest follows that poll
             command = self._command_queue.popleft()
+            attempted.append(command.key)
             failed = False
             try:
                 result = await self._client.write(command.key, command.value)
@@ -403,6 +416,7 @@ class PollLoop:
             )
             self._state = after
             self._notify_subscribers(before, after)
+        return attempted
 
     def _notify_subscribers(self, old_state: AppState, new_state: AppState) -> None:
         """
