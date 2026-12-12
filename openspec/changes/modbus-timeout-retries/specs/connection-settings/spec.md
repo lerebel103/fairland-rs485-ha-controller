@@ -97,3 +97,7 @@ A valid timeout or retries change SHALL be persisted and take effect without res
 #### Scenario: 9.7
 - **WHEN** a message on a timeout or retries command topic arrives with the retain flag set
 - **THEN** the app SHALL ignore it, republish the current value, and log one throttled warning, as in Scenario 5.1.
+
+#### Scenario: 9.8
+- **WHEN** the MQTT session is cancelled or fails while a timeout change is waiting for the request in flight
+- **THEN** the new timeout SHALL still reach the gateway link once that request has finished, so the stored value and the running client never differ; and on shutdown a change still waiting SHALL be abandoned.

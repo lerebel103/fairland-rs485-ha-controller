@@ -46,7 +46,8 @@ Scenario numbers: `C` is `specs/modbus-client/spec.md`, `R` is `specs/modbus-con
   - a store refusal keeps the old value and logs once; a persist failure keeps the new value; a failing gateway call logs once through `Keys.APPLY_FAILED`;
   - a retained command is ignored and republished;
   - stored values out of range fall back to 0.5 and 2 with one warning; startup publishes all five settings; the timeout echoes as `0.5`.
-  Covers S7.1 to S7.3, S8.1 to S8.5, S9.1 to S9.7. Verify: `uv run pytest tests/unit/test_ha_settings.py -q`, `make check`.
+  - a handler cancelled while `set_timeout` waits still delivers the timeout to the gateway once it is free, and `aclose` abandons a change still waiting (PR #17 review).
+  Covers S7.1 to S7.3, S8.1 to S8.5, S9.1 to S9.8. Verify: `uv run pytest tests/unit/test_ha_settings.py -q`, `make check`.
 - [x] 3.2 In `app/ha/catalogue.py`, `discovery.py` and `bridge.py` add the two entities, their `SETTING_FIELDS` and the command subscriptions (D4). Update the entity-count assertions. Tests in `tests/unit/test_ha_discovery.py`, `test_ha_catalogue.py` and `test_ha_bridge.py`:
   - both entities are `number`, `mode: box`, `entity_category: config`, with min, max, step and unit as specified, named `Modbus timeout` and `Modbus retries`, present in TCP and serial mode;
   - they list only the app availability topic, and no command topic sets `retain`;

@@ -125,6 +125,7 @@ class SettingsHandler:
         self._throttle = throttle or LogThrottle(log)
         self._sleep = sleep
         self._reconnect_task: asyncio.Task[None] | None = None
+        self._apply_tasks: set[asyncio.Task[None]] = set()  # timeout applies still waiting for the client
         self.last_change: str | None = None
 
         host = settings.gateway_host
@@ -251,6 +252,18 @@ class SettingsHandler:
         return self._echo(key)
 
     async def _apply_to_gateway(self, key: str, value: float | int) -> None:
+        if key != TIMEOUT:
+            await self._apply(key, value)
+            return
+        # A timeout change waits for the client's lock (one read and its repeats). The config and this
+        # handler already hold the new value, so a cancelled handler (the MQTT session failed) must not
+        # strand the client on the old one: the apply runs as a tracked task that outlives the handler.
+        task = asyncio.get_running_loop().create_task(self._apply(key, value))
+        self._apply_tasks.add(task)
+        task.add_done_callback(self._apply_tasks.discard)
+        await asyncio.shield(task)
+
+    async def _apply(self, key: str, value: float | int) -> None:
         try:
             if key == TIMEOUT:
                 await self._gateway.set_timeout(float(value))
@@ -276,8 +289,9 @@ class SettingsHandler:
             self._throttle.warning(Keys.RECONNECT_FAILED, "gateway reconnect failed; the setting stays as entered")
 
     async def aclose(self) -> None:
-        task = self._reconnect_task
-        if task is not None and not task.done():
+        pending = [t for t in (self._reconnect_task, *self._apply_tasks) if t is not None and not t.done()]
+        for task in pending:
             task.cancel()
+        for task in pending:
             with contextlib.suppress(asyncio.CancelledError):
                 await task

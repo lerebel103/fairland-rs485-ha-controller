@@ -595,3 +595,59 @@ async def test_a_failing_gateway_call_logs_once_through_apply_failed_and_keeps_t
     assert getattr(handler, attr) == new and [m.payload for m in out] == [f"{new:g}"]
     assert len(caplog.records) == 1 and key in caplog.records[0].getMessage()
     assert Keys.APPLY_FAILED == "settings_apply_failed"
+
+
+class _BlockedGateway(FakeGateway):
+    """`set_timeout` waits on `gate`, as the client does while a read holds its lock."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.gate = asyncio.Event()
+
+    async def set_timeout(self, seconds: float) -> None:
+        await self.gate.wait()
+        await super().set_timeout(seconds)
+
+
+def _make_blocked():
+    settings = FakeSettings("gw.local", 4196, 5)
+    gateway = _BlockedGateway()
+    clock = FakeClock()
+    throttle = LogThrottle(logging.getLogger("test.settings"), clock=clock.monotonic)
+    handler = SettingsHandler(settings, gateway, NODE, throttle=throttle, sleep=clock.sleep)
+    return handler, settings, gateway
+
+
+async def test_a_cancelled_timeout_change_still_reaches_the_gateway():
+    """S9.3: the MQTT session is cancelled while the apply waits for the client lock; the stored
+    timeout and the client must not end up different, and resending the value cannot repair it."""
+    handler, settings, gateway = _make_blocked()
+    task = asyncio.ensure_future(handler.handle(_cmd("modbus_timeout"), b"1.5", False))
+    for _ in range(3):
+        await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert handler.timeout == 1.5 and settings.updates == [{"modbus_timeout": 1.5}]
+    assert gateway.timeouts == []  # the client still holds its lock
+    gateway.gate.set()
+    for _ in range(3):
+        await asyncio.sleep(0)
+    assert gateway.timeouts == [1.5]
+    out = await handler.handle(_cmd("modbus_timeout"), b"1.5", False)  # the equal-value path changes nothing
+    assert [m.payload for m in out] == ["1.5"] and gateway.timeouts == [1.5]
+
+
+async def test_aclose_cancels_a_pending_timeout_apply():
+    handler, _settings, gateway = _make_blocked()
+    task = asyncio.ensure_future(handler.handle(_cmd("modbus_timeout"), b"1.5", False))
+    for _ in range(3):
+        await asyncio.sleep(0)
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    await handler.aclose()
+    gateway.gate.set()
+    for _ in range(3):
+        await asyncio.sleep(0)
+    assert gateway.timeouts == [] and not handler._apply_tasks
